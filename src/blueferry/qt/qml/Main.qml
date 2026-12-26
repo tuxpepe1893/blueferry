@@ -21,6 +21,8 @@ Kirigami.ApplicationWindow {
     property bool firstRunRedirected: false
     property var iphoneSettingsPage: null
     property string pendingMessageHandle: ""
+    property string notificationHandle: ""
+    property bool notificationNeedsSelection: false
     // A conversation or message chosen in the search that was not loaded yet.
     property string pendingThreadKey: ""
     // The message a search hit pointed at: scrolled to and marked.
@@ -59,6 +61,7 @@ Kirigami.ApplicationWindow {
     }
 
     function markSelectedThreadRead() {
+        if (notificationHandle && notificationNeedsSelection) return
         if (!root.visible || !root.active || !root.tabsVisible
                 || root.iphoneSettingsPage !== null || root.currentTab !== root.messagesTab)
             return
@@ -68,16 +71,16 @@ Kirigami.ApplicationWindow {
     }
 
     function selectMessage(handle) {
-        const thread = conversationLogic.threadForMessage(bridge.threads, handle)
-        if (!thread) return false
         const notification = pendingMessageHandle === handle
+        const thread = conversationLogic.threadForMessage(bridge.threads, handle, notification)
+        if (!thread) return false
         showTab(messagesTab)
         selectedThreadKey = thread.key
         pendingMessageHandle = ""
         if (notification) {
             focusedMessageHandle = ""
             Qt.callLater(() => {
-                if (root.selectedThreadKey !== thread.key || root.pendingMessageHandle
+                if (root.selectedThreadKey !== thread.key || root.notificationHandle !== handle
                         || !composer.visible || root.Controls.Overlay.overlay.activeFocus) return
                 messageList.positionViewAtBeginning()
                 if (composer.enabled) composer.forceActiveFocus()
@@ -89,6 +92,9 @@ Kirigami.ApplicationWindow {
     function selectThreadKey(key) {
         showTab(messagesTab)
         if (threadByKey(key)) {
+            // A deliberate contact or search choice supersedes a popup.
+            pendingMessageHandle = ""
+            notificationHandle = ""
             selectedThreadKey = key
             pendingThreadKey = ""
             return true
@@ -106,6 +112,11 @@ Kirigami.ApplicationWindow {
     function openSearchTarget(target) {
         if (!target)
             return
+        if (target.kind === "conversation" || target.kind === "message") {
+            if (notificationHandle) selectedThreadKey = ""
+            notificationHandle = ""
+            pendingMessageHandle = ""
+        }
         if (target.kind === "conversation") {
             focusedMessageHandle = ""
             selectThreadKey(target.thread_key)
@@ -299,8 +310,11 @@ Kirigami.ApplicationWindow {
         function onThreadsChanged() {
             const selected = root.selectedThread()
             root.selectedThreadKey = selected ? selected.key : ""
-            if (root.pendingMessageHandle !== "")
-                root.selectMessage(root.pendingMessageHandle)
+            // Allow only the first cold snapshot to focus the editor.
+            if (root.pendingMessageHandle && !root.selectMessage(root.pendingMessageHandle)) {
+                root.pendingMessageHandle = ""
+                root.notificationHandle = ""
+            }
             if (root.pendingThreadKey !== "" && root.threadByKey(root.pendingThreadKey)) {
                 root.selectedThreadKey = root.pendingThreadKey
                 root.pendingThreadKey = ""
@@ -321,9 +335,20 @@ Kirigami.ApplicationWindow {
 
         function onMessageOpenRequested(handle) {
             root.pendingThreadKey = ""
+            root.notificationHandle = handle
+            root.notificationNeedsSelection = false
             root.pendingMessageHandle = handle
-            if (!root.selectMessage(handle)) {
+            if (!handle || !root.selectMessage(handle)) {
+                root.selectedThreadKey = ""
+                root.focusedMessageHandle = ""
+                root.notificationNeedsSelection = true
+                if (!handle || (root.bridge.threads || []).length) {
+                    // A later reuse of a missing or ambiguous handle must not steal focus.
+                    root.pendingMessageHandle = ""
+                    root.notificationHandle = ""
+                }
                 if (composer.activeFocus) root.contentItem.forceActiveFocus()
+                root.showTab(root.messagesTab)
                 root.bridge.refresh()
             }
         }
@@ -874,6 +899,7 @@ Kirigami.ApplicationWindow {
                                         onAccepted: {
                                             if (!threadList.count) return
                                             root.pendingMessageHandle = ""
+                                            root.notificationHandle = ""
                                             root.focusedMessageHandle = ""
                                             root.selectedThreadKey = threadList.rows[0].key
                                             composer.forceActiveFocus()
@@ -953,6 +979,7 @@ Kirigami.ApplicationWindow {
                                             }
                                             onClicked: {
                                                 root.pendingMessageHandle = ""
+                                                root.notificationHandle = ""
                                                 root.focusedMessageHandle = ""
                                                 root.selectedThreadKey = modelData.key
                                             }
@@ -1270,6 +1297,16 @@ Kirigami.ApplicationWindow {
                                         visible: messagesPage.thread !== null
                                     }
 
+                                    Kirigami.InlineMessage {
+                                        Layout.fillWidth: true
+                                        Layout.margins: Kirigami.Units.smallSpacing
+                                        visible: root.notificationHandle !== "" && messagesPage.thread !== null
+                                        type: Kirigami.MessageType.Information
+                                        text: root.notificationNeedsSelection
+                                            ? qsTr("Select this conversation in the list before replying.")
+                                            : qsTr("For group replies or further messages, select this conversation again in the list.")
+                                    }
+
                                     RowLayout {
                                         objectName: "composerRow"
                                         visible: messagesPage.thread !== null
@@ -1318,6 +1355,13 @@ Kirigami.ApplicationWindow {
                                             enabled: composer.enabled && composer.text.trim() !== ""
                                             Accessible.name: qsTr("Send Message")
                                             onClicked: {
+                                                if (root.notificationHandle) {
+                                                    root.bridge.sendThread(
+                                                        messagesPage.thread.key, composer.text,
+                                                        false, root.notificationHandle
+                                                    )
+                                                    return
+                                                }
                                                 root.bridge.sendThread(
                                                     messagesPage.thread.key,
                                                     composer.text,

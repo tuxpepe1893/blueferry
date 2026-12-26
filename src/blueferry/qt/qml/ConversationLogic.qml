@@ -67,14 +67,19 @@ QtObject {
         return null
     }
 
-    function threadForMessage(threads, handle) {
+    function threadForMessage(threads, handle, notification) {
+        let found = null
         for (let index = 0; index < threads.length; ++index) {
             const messages = threads[index].messages || []
             for (let messageIndex = 0; messageIndex < messages.length; ++messageIndex) {
-                if (messages[messageIndex].handle === handle) return threads[index]
+                const message = messages[messageIndex]
+                if (message.handle !== handle) continue
+                if (!notification) return threads[index]
+                if (found || message.outgoing) return null
+                found = threads[index]
             }
         }
-        return null
+        return found
     }
 
     function threadIsUnread(thread) {

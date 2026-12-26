@@ -48,9 +48,10 @@ from blueferry.conversation_state import (
 )
 from blueferry.doctor_report import DoctorReport, DoctorRunner
 from blueferry.i18n import _
-from blueferry.limits import MAX_CALL_HISTORY_QUERY_LIMIT
+from blueferry.limits import MAX_CALL_HISTORY_QUERY_LIMIT, MAX_OUTGOING_BODY_BYTES
 from blueferry.models import BackendStatus, CallsSnapshot, Thread
 from blueferry.notification_history import NotificationHistory
+from blueferry.notification_reply import REVIEW_PREFIX, reviewed_sender
 from blueferry.onboarding import OnboardingState, effective_compatibility
 from blueferry.photos_model import PhotosTabModel
 from blueferry.protocol import BUS_NAME, EVENTS_IFACE, OBJECT_PATH, TETHER_IFACE
@@ -295,6 +296,9 @@ class BridgeController(QObject):
         # Whether the last prompt asked to reply to the sender alone, so an
         # answer that no longer matches it gets the sender's wording.
         self._confirming_sender = False
+        self._notification_choice: tuple[str, str, str] | None = None
+        self._notification_ready = False
+        self.messageOpenRequested.connect(self._open_notification)
         self._contact_results: list[dict] = []
         self._state = ConversationState(select_first=False)
         self._status: dict = {}
@@ -1929,8 +1933,17 @@ class BridgeController(QObject):
     def _apply_snapshot(self, result: tuple[ConversationSnapshot, list[dict] | None]) -> None:
         snapshot, threads = result
         self._state.apply_snapshot(snapshot)
+        self._notification_ready = (
+            threads is not None and not snapshot.thread_error and not snapshot.status_error
+            and (snapshot.status is None or snapshot.status.map)
+        )
         if threads is not None:
             self._threads = threads
+        choice = self._notification_choice
+        if choice and self._notification_target(choice[0]) != choice:
+            # A missing or changed message must not become eligible again on refresh.
+            self._notification_choice = None
+        if threads is not None:
             self.threadsChanged.emit()
         if snapshot.status is not None or snapshot.status_error:
             self._status = self._state.status.to_dict()
@@ -1971,8 +1984,27 @@ class BridgeController(QObject):
         task.signals.finished.connect(lambda: (self._tasks.discard(task), finished()))
         self._pool.start(task)
 
+    def _notification_target(self, handle: str) -> tuple[str, str, str] | None:
+        if not handle or not self._notification_ready:
+            return None
+        for row in self._threads:
+            messages = row.get("messages")
+            if messages and messages[-1].get("handle") == handle:
+                key = row["key"]
+                choice = reviewed_sender(self._threads, key, handle=handle)
+                return (handle, key, choice[1]) if choice else None
+        return None
+
+    def _open_notification(self, handle: str) -> None:
+        self._pending_group = None
+        # A later refresh can display a message but cannot identify the original popup.
+        self._notification_choice = self._notification_target(handle)
+
     @Slot(str, str, bool)
-    def sendThread(self, key: str, body: str, confirm_group: bool) -> None:
+    @Slot(str, str, bool, str)
+    def sendThread(
+        self, key: str, body: str, confirm_group: bool, notification_handle: str | None = None,
+    ) -> None:
         draft = body
         state = self._state
         pending = self._pending_group
@@ -1984,11 +2016,41 @@ class BridgeController(QObject):
                     else ReplyDisposition.STALE_GROUP
                 ).message)
                 return
+        expected = pending[2] if confirm_group and pending else None
+        review_token = ""
+        if notification_handle is not None or (expected and expected.startswith(REVIEW_PREFIX)):
+            choice = self._notification_choice
+            review = reviewed_sender(self._threads, key, handle=notification_handle)
+            if (
+                not choice or not review or choice[1:] != (key, review[1])
+                or (notification_handle is not None and choice[0] != notification_handle)
+                or (confirm_group and review[1] != expected)
+            ):
+                self._set_error(_(
+                    "Select this conversation again in the list and check the recipients "
+                    "before replying."
+                ))
+                return
+            if not body.strip() or len(body.strip().encode("utf-8")) > MAX_OUTGOING_BODY_BYTES:
+                self._set_error(_("Check the message length before replying."))
+                return
+            address, review_token = review
+            expected = None  # The checked sender choice has its own token.
+        if confirm_group or notification_handle is None:
+            self._notification_choice = None
         plan = state.plan_reply(
-            body, thread_key=key, confirm_group=confirm_group,
-            expected_group_token=pending[2] if confirm_group else None,
+            body, thread_key=key, confirm_group=confirm_group, expected_group_token=expected,
         )
         thread = plan.thread
+        if review_token:
+            if not plan.ready or thread is None or thread.key != key or thread.is_group:
+                self._set_error(ReplyDisposition.STALE_SENDER.message)
+                return
+            if not confirm_group:
+                self._pending_group = (key, plan.body, review_token)
+                self._confirming_sender = True
+                self.senderConfirmationRequested.emit(key, draft, thread.name, address)
+                return
         if plan.disposition is ReplyDisposition.NEEDS_PARTICIPANTS and thread is not None:
             self.groupParticipantsRequested.emit(thread.key, draft)
             return
@@ -2017,7 +2079,7 @@ class BridgeController(QObject):
         self._run(
             lambda: self._backend.send_to_thread(
                 key, plan.body, confirm_group=plan.confirm_group,
-                expected_group_token=plan.expected_group_token,
+                expected_group_token=review_token or plan.expected_group_token,
             ),
             completed,
         )
@@ -2944,6 +3006,8 @@ class BridgeController(QObject):
             self._configuration = ConfigurationState(False, "", "", "")
             self._status = {}
             self._threads = []
+            self._notification_choice = None
+            self._notification_ready = False
             self._state = ConversationState(select_first=False)
             self._pending_group = None
             self._contact_results = []
