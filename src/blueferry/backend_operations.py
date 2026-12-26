@@ -74,6 +74,7 @@ from blueferry.named_groups import is_unnamed_group_key, stored_named_group_key
 from blueferry.notification_log import PinLimitError
 from blueferry.notification_open import MAX_ACTIVATION_TOKEN_CHARS, MAX_CLICK_ID_CHARS
 from blueferry.notification_open_map import open_map_entries
+from blueferry.notification_reply import REVIEW_PREFIX, reviewed_sender
 from blueferry.obex.map_query import list_recent_messages
 from blueferry.obex.map_send import send_group_message, send_message
 from blueferry.protocol import MESSAGES_API_VERSION
@@ -413,6 +414,8 @@ class BackendOperations:
         self.sessions = sessions
         self.dependencies = dependencies or BackendDependencies()
         self._confirmed_groups: dict[str, str] = {}
+        self._reply_map: object | None = None
+        self._reply_session = ""
         self._roster_check_pending = False
         self._deleting = False
         # Content-free GetStatus marker for click-rule edits. Clients reread
@@ -643,6 +646,14 @@ class BackendOperations:
         thread = self._conversations.find(thread_key)
         if thread is None:
             raise NotFoundError("thread no longer exists in local history")
+        if expected_group_token.startswith(REVIEW_PREFIX):
+            review = reviewed_sender(
+                self._conversations.threads(), thread_key, session=self._current_reply_session(),
+            )
+            if not confirm_group or not review or review[1] != expected_group_token:
+                raise ConfirmationRequiredError("review the conversation again before replying")
+            self._require_map()
+            return thread, [review[0]], None
         thread_key = str(thread["key"])
         if (
             not thread["is_group"] and confirm_group
@@ -724,9 +735,22 @@ class BackendOperations:
             storage=self.dependencies.storage,
         )
 
+    def _current_reply_session(self) -> str:
+        # A reconnect can reuse the same object path and message handles.
+        current = self.sessions.map
+        if current is not self._reply_map:
+            self._reply_map = current
+            self._reply_session = secrets.token_hex(12) if current is not None else ""
+        return self._reply_session
+
     def list_threads(self, limit: int) -> list[dict]:
         bounded = max(1, min(int(limit), MAX_THREAD_QUERY_LIMIT))
-        return bound_thread_response(self._present_threads(self._conversations.threads())[:bounded])
+        threads = self._present_threads(self._conversations.threads())[:bounded]
+        session = self._current_reply_session()
+        for item in threads:
+            if session and not item["is_group"] and item["reply_ready"]:
+                item["reply_session"] = session
+        return bound_thread_response(threads)
 
     def _starred_keys(self) -> set[str]:
         store = self.dependencies.starred_threads

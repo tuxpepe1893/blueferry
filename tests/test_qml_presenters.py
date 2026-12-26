@@ -6299,6 +6299,66 @@ def test_dial_field_preserves_invalid_input_and_never_offers_a_call(
     _wait_closed(dialog)
 
 
+def _reply_row(key, handle):
+    return {
+        "key": key, "name": key, "recipients": [key + "@example.invalid"],
+        "messages": [{"handle": handle, "body": "Hello", "sender": key, "outgoing": False}],
+        "is_group": False, "reply_ready": True, "starred": False, "unread": True,
+    }
+
+
+@pytest.mark.parametrize("mode", ["warm", "cold", "missing", "duplicate"])
+def test_manual_contact_retires_notification_even_after_refresh(qml_engine, settings_window, mode):
+    window, bridge = settings_window
+    one = _reply_row("first", "m1")
+    two = _reply_row("second", "m2")
+    appeared = [one, two]
+    bridge.setProperty("threads", {
+        "warm": appeared, "cold": [], "missing": [two],
+        "duplicate": [one, _reply_row("third", "m1"), two],
+    }[mode])
+    bridge.messageOpenRequested.emit("m1")
+    if mode == "cold":
+        bridge.setProperty("threads", appeared)
+        assert window.property("notificationNeedsSelection")
+    if mode in ("warm", "cold"):
+        assert window.property("notificationHandle") == "m1"
+        assert window.property("selectedThreadKey") == "first"
+    else:
+        assert not window.property("pendingMessageHandle")
+        assert not window.property("selectedThreadKey")
+        bridge.setProperty("threads", appeared)
+        assert not window.property("selectedThreadKey")
+    _evaluate(qml_engine, "testWindow.messageAddress('second@example.invalid')")
+    assert window.property("selectedThreadKey") == "second"
+    assert not window.property("notificationHandle") and not window.property("pendingMessageHandle")
+    bridge.setProperty("threads", [two, one])
+    QGuiApplication.processEvents()
+    assert window.property("selectedThreadKey") == "second"
+    assert not any(c["method"] == "sendThread" for c in _evaluate(qml_engine, "testBridge.calls"))
+
+
+def test_unresolved_cold_popup_only_gets_one_refresh(settings_window):
+    window, bridge = settings_window
+    bridge.messageOpenRequested.emit("m1")
+    bridge.setProperty("threads", [_reply_row("second", "m2")])
+    assert not window.property("pendingMessageHandle")
+    assert not window.property("notificationHandle")
+    bridge.setProperty("threads", [_reply_row("first", "m1")])
+    assert not window.property("selectedThreadKey")
+
+
+def test_cold_popup_does_not_mark_a_late_match_read(qml_engine, settings_window):
+    window, bridge = settings_window
+    window.requestActivate()
+    bridge.messageOpenRequested.emit("m1")
+    bridge.setProperty("threads", [_reply_row("first", "m1")])
+    QTest.qWait(40)
+    assert window.property("selectedThreadKey") == "first"
+    assert window.property("notificationNeedsSelection")
+    assert not any(c["method"] == "markThreadRead" for c in _evaluate(qml_engine, "testBridge.calls"))
+
+
 def test_notification_focuses_reply_after_loading_and_on_repeat(qml_engine, settings_window):
     window, bridge = settings_window
     window.requestActivate()
