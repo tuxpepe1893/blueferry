@@ -280,6 +280,7 @@ class BearerSupervisor:
         on_le_dial: ObserveLeDial | None = None,
         on_reconnect_state: Callable[[], None] | None = None,
         bluez_blocked: Callable[[], bool] | None = None,
+        allow_connect: Callable[[], bool] | None = None,
         profile_busy: Callable[[], bool] | None = None,
         on_bluez_error: Callable[[Exception], None] | None = None,
         on_bluez_ok: Callable[[], None] | None = None,
@@ -309,6 +310,7 @@ class BearerSupervisor:
         # answer, every read waits for its timeout and every dial queues more
         # kernel work, so the supervisor stays idle.
         self._bluez_blocked = bluez_blocked or (lambda: False)
+        self._allow_connect = allow_connect or (lambda: True)
         self._profile_busy = profile_busy or (lambda: False)
         self._on_bluez_error = on_bluez_error
         self._on_bluez_ok = on_bluez_ok
@@ -1485,6 +1487,10 @@ class BearerSupervisor:
             return
         if self._clock() < self._next_attempt[kind]:
             return
+        # Also covers timer callbacks and requests queued before a policy change.
+        # A blocked peer must not consume the LE dial budget or change preference.
+        if not self._allow_connect():
+            return
         if kind == "le":
             if not self._le_recovery_budget.take():
                 return
@@ -1508,6 +1514,10 @@ class BearerSupervisor:
                     # leaves the preference untouched.
                     self._prefer("bredr")
                     self._le_preference_restore_pending = True
+                    # PreferredBearer may have required a slow D-Bus round trip.
+                    if not self._allow_connect():
+                        self._clear_connect_request(kind)
+                        return
             else:
                 # Advertising while this asynchronous call is outstanding can
                 # abort the dial locally. The daemon withdraws solicitation
@@ -1695,6 +1705,8 @@ class BearerSupervisor:
             or self._connecting
             or self._disconnecting
         ):
+            return
+        if not self._allow_connect():
             return
         try:
             self._prefer("le")

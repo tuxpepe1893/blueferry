@@ -193,6 +193,120 @@ def _in_background(target: Callable[[], None], name: str) -> None:
     threading.Thread(target=target, name=name, daemon=True).start()
 
 
+class _PhonePermission:
+    """Track Device1.Blocked without waiting for org.bluez on the GLib thread."""
+
+    def __init__(self, path: str, ready: Callable[[], None]) -> None:
+        self._path = path
+        self._ready = ready
+        self._matches = []
+        self._pending: object | None = None
+        self._expires = 0.0
+        self._sent = 0.0
+        self._closed = False
+
+    def invalidate(self) -> None:
+        self._pending = None
+        self._expires = 0.0
+
+    def _changed(self, interface, changed, invalidated) -> None:
+        if interface != "org.bluez.Device1":
+            return
+        if "Blocked" in changed or "Blocked" in invalidated:
+            # A signal can arrive before an older Get reply. Withdraw the old
+            # permission first. Only a direct Get can grant a replacement.
+            self.invalidate()
+
+    def _removed(self, path, interfaces) -> None:
+        if path == self._path and "org.bluez.Device1" in interfaces:
+            self.invalidate()
+
+    def _owner(self, _name, _old, _new) -> None:
+        self.invalidate()
+
+    @staticmethod
+    def _unblocked(value) -> bool:
+        return isinstance(value, (bool, dbus.Boolean)) and not bool(value)
+
+    def _watch(self, bus) -> None:
+        # These matches must precede the initial read even in Classic-only
+        # mode and while the rest of the daemon is waiting to initialize.
+        add = bus.add_signal_receiver
+        self._matches.append(add(
+            self._changed, signal_name="PropertiesChanged", bus_name="org.bluez",
+            dbus_interface="org.freedesktop.DBus.Properties",
+            path=self._path, arg0="org.bluez.Device1",
+        ))
+        self._matches.append(add(
+            self._removed, signal_name="InterfacesRemoved", bus_name="org.bluez",
+            dbus_interface="org.freedesktop.DBus.ObjectManager", path="/",
+        ))
+        self._matches.append(add(
+            self._owner, signal_name="NameOwnerChanged", bus_name="org.freedesktop.DBus",
+            dbus_interface="org.freedesktop.DBus", path="/org/freedesktop/DBus",
+            arg0="org.bluez",
+        ))
+        if any(match is None for match in self._matches):
+            raise ValueError("incomplete BlueZ permission watch")
+
+    def _remove_watches(self) -> None:
+        matches, self._matches = self._matches, []
+        for match in matches:
+            try:
+                match.remove()
+            except Exception:
+                log.debug("could not remove Bluetooth permission watch", exc_info=True)
+
+    def _read(self) -> None:
+        if self._closed:
+            return
+        sent = time.monotonic()
+        if self._pending is not None and sent - self._sent <= 0.25:
+            return
+        token = object()
+        self._pending = token
+        self._sent = sent
+
+        def reply(value) -> None:
+            if self._pending is not token:
+                return
+            self.invalidate()
+            if self._unblocked(value) and time.monotonic() - sent <= 0.25:
+                # The existing two-second target check refreshes the grant.
+                # Reject expired evidence if the check is delayed or missed.
+                self._expires = sent + 5.0
+                self._ready()
+
+        try:
+            bus = get_system_bus()
+            if not self._matches:
+                self._watch(bus)
+            bus.call_async(
+                "org.bluez", self._path, "org.freedesktop.DBus.Properties",
+                "Get", "ss", ("org.bluez.Device1", "Blocked"),
+                reply, lambda _error: reply(None), timeout=0.25,
+            )
+        except (dbus.exceptions.DBusException, OSError, ValueError):
+            self.invalidate()
+            self._remove_watches()
+
+    def allowed(self) -> bool:
+        if self._closed:
+            return False
+        if time.monotonic() >= self._expires:
+            self._read()
+        return self._pending is None and time.monotonic() < self._expires
+
+    def poll(self) -> None:
+        if self._matches:
+            self._read()
+
+    def stop(self) -> None:
+        self._closed = True
+        self.invalidate()
+        self._remove_watches()
+
+
 class Daemon:
     def __init__(self) -> None:
         self.pairing_trace = PairingTrace()
@@ -353,6 +467,8 @@ class Daemon:
             owner_pid=_bluez_pid,
             on_change=self._on_bluez_health_changed,
         )
+        self._permission_wait = False
+        self._phone_permission = _PhonePermission(device_path, self._resume_if_unblocked)
         self.bearers = BearerSupervisor(
             device_path,
             le_enabled=False,
@@ -365,6 +481,7 @@ class Daemon:
             # Publish the report only; a flip is not a bearer transition.
             on_le_bond_report=self._emit_status,
             bluez_blocked=lambda: self.bluez_health.unresponsive,
+            allow_connect=self._phone_allows_connect,
             profile_busy=lambda: self.phone_audio_route.busy,
             on_bluez_error=self.bluez_health.report,
             on_bluez_ok=self.bluez_health.report_success,
@@ -457,6 +574,7 @@ class Daemon:
             cancel=GLib.source_remove,
             prepare_resume=self._prepare_iphone_resume,
             media_state=self._iphone_playback_state,
+            allow_connect=self._phone_allows_connect,
             change_blocked=lambda: (
                 not self.bearers.can_change_profiles or self.recovery.active
             ),
@@ -534,7 +652,9 @@ class Daemon:
                 schedule=GLib.timeout_add_seconds,
                 cancel=GLib.source_remove,
             ),
-            classic_ready=lambda: classic_reachable(self.bearers, self.sessions),
+            classic_ready=lambda: (
+                classic_reachable(self.bearers, self.sessions) and self._phone_allows_connect()
+            ),
             autoconnect_ready=lambda: (
                 self.profiles.ready and not self.recovery.active
             ),
@@ -603,6 +723,7 @@ class Daemon:
                 self.bearers.enable_le if config.ANCS_ENABLED else None
             ),
             attempt_ready=lambda: classic_reachable(self.bearers, self.sessions),
+            allow_connect=self._phone_allows_connect,
         )
         recovery_adapter = BluezRecoveryAdapter(
             config.ADAPTER, config.IPHONE_MAC,
@@ -730,6 +851,8 @@ class Daemon:
         return result
 
     def _on_bluez_health_changed(self) -> None:
+        if self.bluez_health.unresponsive:
+            self._phone_permission.invalidate()
         self._emit_status()
         if not self.bluez_health.unresponsive:
             # Not re-entrantly from a ping reply or owner-change handler.
@@ -1597,7 +1720,20 @@ class Daemon:
             self._emit_status()
         return False
 
+    def _phone_allows_connect(self) -> bool:
+        return not self.bluez_health.unresponsive and self._phone_permission.allowed()
+
+    def _resume_if_unblocked(self) -> None:
+        # A deferred reply should advance initial setup just once. Keep
+        # periodic policy refreshes separate from normal supervisor timers.
+        if not self._permission_wait or self._initialization_retry_id is None:
+            return
+        self._permission_wait = False
+        GLib.source_remove(self._initialization_retry_id)
+        self._initialization_retry_id = GLib.idle_add(self._initialize)
+
     def _initialize_bluetooth(self) -> None:
+        self._permission_wait = False
         if (config.ANCS_ENABLED or self.recovery.adapter.restore_pending
                 or self.recovery.adapter.cleanup_pending):
             self.recovery.start()
@@ -1615,6 +1751,12 @@ class Daemon:
         # Remember the bond before starting supervisors: even a partially
         # initialized daemon must stop if the phone is subsequently forgotten.
         self._target_bond_status = True
+        # Leave the bridge available, with no solicitation, dial or OBEX open.
+        # A later unblock needs no restart. Never change the BlueZ policy.
+        if not self._phone_allows_connect():
+            self._permission_wait = True
+            self._initialization_retry_id = GLib.timeout_add_seconds(15, self._initialize)
+            return
 
         # Class-of-Device is controller state, not durable configuration.
         # Repair it before opening either bearer and continue supervising it
@@ -1778,6 +1920,7 @@ class Daemon:
     def _on_bluez_owner_changed(self, _name, old_owner, new_owner) -> None:
         if self._bluez_owner_match is None:
             return
+        self._phone_permission.invalidate()
         self._bluez_owner_generation += 1
         generation = self._bluez_owner_generation
         self.phone_audio_route.bluez_owner_changed(bool(new_owner))
@@ -1978,11 +2121,14 @@ class Daemon:
             self.proximity.local_disconnect()
 
     def _on_adapter_power_changed(self, _interface, changed, invalidated) -> None:
+        if "Powered" in changed or "Powered" in invalidated:
+            self._phone_permission.invalidate()
         if not self.recovery.active and ("Powered" in changed or "Powered" in invalidated):
             self.recovery.invalidate()
         self._apply_adapter_inhibitors(changed)
 
     def _on_prepare_for_sleep(self, sleeping) -> None:
+        self._phone_permission.invalidate()
         self.recovery.invalidate(suspended=bool(sleeping))
         if bool(sleeping):
             self.proximity.suspending()
@@ -2386,6 +2532,8 @@ class Daemon:
     def _check_target_config(self) -> bool:
         mac, adapter = config.current_target()
         if mac == config.IPHONE_MAC and adapter == config.ADAPTER:
+            if not self.bluez_health.unresponsive:
+                self._phone_permission.poll()
             bonded = bond_status(mac, adapter, cached=True)
             # Unavailable adapters and transient inspection failures say
             # nothing about whether a bond was removed.
@@ -2480,6 +2628,8 @@ class Daemon:
 
     def stop(self) -> None:
         log.info("=== BlueFerry stopping ===")
+        self._permission_wait = False
+        self._phone_permission.stop()
         owner_match, self._bluez_owner_match = self._bluez_owner_match, None
         if owner_match is not None:
             try:

@@ -1887,6 +1887,7 @@ def test_queued_audio_resume_is_validated_before_gatt_write(harness, make_daemon
     audio._schedule, audio._cancel = audio_timers.schedule, audio_timers.cancel
     audio._on_changed = lambda: None
     audio._change_blocked = lambda: False
+    audio._allow_connect = lambda: True
     audio.start()
     audio.set_route("phone", lambda _: None, pytest.fail)
     audio_bus.tree = tree()

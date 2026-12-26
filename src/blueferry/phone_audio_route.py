@@ -132,6 +132,7 @@ class PhoneAudioRoute:
         media_state: Callable[[], str] | None = None,
         change_blocked: Callable[[], bool] | None = None,
         bluez_blocked: Callable[[], bool] | None = None,
+        allow_connect: Callable[[], bool] | None = None,
     ) -> None:
         self._bus = bus
         self._device_path = device_path
@@ -155,6 +156,7 @@ class PhoneAudioRoute:
         self._resume_generation = 0
         self._change_blocked = change_blocked or (lambda: False)
         self._bluez_blocked = bluez_blocked or (lambda: False)
+        self._allow_connect = allow_connect or (lambda: True)
         # Bumped by every probe, owner change and stop(); only the latest
         # probe is applied. Live signals do not bump it: bluetoothd sends its
         # signals and the GetManagedObjects reply over one connection, and
@@ -535,6 +537,9 @@ class PhoneAudioRoute:
             raise InvalidArgumentsError("route must be 'pc' or 'phone'")
         if self._stopped or self._bluez_blocked() or self._change_blocked():
             raise NotReadyError(IN_PROGRESS_TEXT)
+        # Keep release of a current stream available even when new dials are blocked.
+        if route == ROUTE_PC and not self._allow_connect():
+            raise NotReadyError("Bluetooth connection to the phone is paused")
         current, reason = self._route()
         if current == ROUTE_UNAVAILABLE:
             if reason == REASON_POLICY:

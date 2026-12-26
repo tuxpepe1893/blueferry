@@ -830,8 +830,10 @@ def test_new_intent_or_connection_invalidates_even_a_queued_resume(event):
     assert not resumed
 
 
-def test_daemon_audio_guard_observes_health_recovery_and_supervisor(make_daemon):
+def test_daemon_audio_guard_observes_health_recovery_and_supervisor(make_daemon, monkeypatch):
     instance = make_daemon()
+    blocked = True
+    monkeypatch.setattr(instance._phone_permission, "allowed", lambda: not blocked)
     subject = instance.phone_audio_route
     subject._allowed = True
     subject._bus = Bus(tree())
@@ -853,6 +855,10 @@ def test_daemon_audio_guard_observes_health_recovery_and_supervisor(make_daemon)
     assert [call[2] for call in subject._bus.calls] == ["GetManagedObjects"]
     instance.bluez_health = SimpleNamespace(unresponsive=False)
     instance.recovery = SimpleNamespace(active=False)
+    with pytest.raises(NotReadyError, match="paused"):
+        subject.set_route("pc", pytest.fail, pytest.fail)
+    assert [call[2] for call in subject._bus.calls] == ["GetManagedObjects"]
+    blocked = False
     errors = []
     subject.set_route("pc", pytest.fail, errors.append)
     assert instance.bearers.busy

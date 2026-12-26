@@ -9,6 +9,7 @@ from blueferry.bluez_health import BluezHealth
 
 
 class _Bearer:
+    device_path = "/test/phone"
     le_state = False
     legacy_connected = False
     le_bond_suspect = False
@@ -143,7 +144,9 @@ def _ready_bluetooth(monkeypatch, calls):
         watches.append((callback, kwargs, match))
         return match
 
-    monkeypatch.setattr(daemon, 'get_system_bus', lambda: SimpleNamespace(add_signal_receiver=watch))
+    monkeypatch.setattr(daemon._PhonePermission, "allowed", lambda _self: True)
+    bus = SimpleNamespace(add_signal_receiver=watch)
+    monkeypatch.setattr(daemon, "get_system_bus", lambda: bus)
     monkeypatch.setattr(daemon, "bond_status", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(
         daemon.bluez_setup,
