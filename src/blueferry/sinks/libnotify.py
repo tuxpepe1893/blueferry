@@ -1294,6 +1294,10 @@ class LibnotifySink:
                 dbus.Array([], signature="s"),
                 dbus.Dictionary({"urgency": dbus.Byte(1)}, signature="sv"),
                 dbus.Int32(config.NOTIFICATION_TIMEOUT_MS),
+                reply_handler=lambda _nid: None,
+                error_handler=lambda error: log.error(
+                    "libnotify Notify (message reply) failed: %s", type(error).__name__,
+                ),
             )
         except dbus.exceptions.DBusException as error:
             log.error("libnotify Notify (message reply) failed: %s", error.get_dbus_name())

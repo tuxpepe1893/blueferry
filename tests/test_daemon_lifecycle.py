@@ -457,6 +457,7 @@ def test_initially_missing_bond_keeps_control_service_and_retries_alive(
     # Pairing later lets the pending retry advance into Bluetooth setup.
     started = []
     monkeypatch.setattr(daemon_mod, "bond_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(instance._phone_permission, "allowed", lambda: True)
 
     def start_adapter():
         started.append(True)
@@ -480,6 +481,7 @@ def test_bonded_start_removes_old_audio_policy_before_adapter_class(make_daemon,
     instance.recovery = _idle_recovery()
     order = []
     monkeypatch.setattr(daemon_mod, "bond_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(instance._phone_permission, "allowed", lambda: True)
     instance.phone_audio = SimpleNamespace(
         remove=lambda: order.append("audio-removed")
     )
@@ -504,6 +506,7 @@ def test_bond_removed_after_partial_initialization_still_stops_daemon(make_daemo
         start=lambda: (_ for _ in ()).throw(RuntimeError("partial startup")),
     )
     monkeypatch.setattr(daemon_mod, "bond_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(instance._phone_permission, "allowed", lambda: True)
     monkeypatch.setattr(
         daemon_mod.config, "current_target",
         lambda: (daemon_mod.config.IPHONE_MAC, daemon_mod.config.ADAPTER),
@@ -530,6 +533,7 @@ def test_busy_adapter_during_root_start_leaves_repair_to_supervisor(
     instance.recovery = _idle_recovery()
     order = []
     monkeypatch.setattr(daemon_mod, "bond_status", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(instance._phone_permission, "allowed", lambda: True)
     instance.phone_audio = SimpleNamespace(remove=lambda: None)
     instance.adapter_class = SimpleNamespace(start=lambda: order.append("class"))
     # The BlueZ ping has its own tests; keep its timer and bus calls inert.
@@ -552,6 +556,7 @@ def test_busy_adapter_during_root_start_leaves_repair_to_supervisor(
     monkeypatch.setattr(instance, "_watch_bluez_owner", lambda: order.append("owner"))
     instance.solicitation = SimpleNamespace(start=lambda: order.append("solicitation"))
     instance.bearers = SimpleNamespace(
+        device_path="/test/phone",
         start=lambda: order.append("bearers") or (_ for _ in ()).throw(RuntimeError("stop"))
     )
     caplog.set_level("INFO", logger=daemon_mod.log.name)

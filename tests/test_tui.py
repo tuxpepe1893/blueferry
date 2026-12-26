@@ -975,7 +975,10 @@ def test_textual_group_members_suggest_contacts_and_save_then_send() -> None:
             )
             # The draft continues through the normal path, confirmation first.
             assert isinstance(app.screen, GroupConfirmScreen)
-            await pilot.click("#confirm-send")
+            # The worker can push this modal before its first layout.
+            # Let the pilot drain screen events and verify the click lands.
+            await pilot.pause()
+            assert await pilot.click("#confirm-send")
             for _attempt in range(30):
                 if backend.sent:
                     break

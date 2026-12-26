@@ -64,6 +64,7 @@ class ProfileSupervisor:
         on_attempt_pending: Callable[[], None] | None = None,
         on_first_attempt_complete: Callable[[], None] | None = None,
         attempt_ready: Callable[[], bool] | None = None,
+        allow_connect: Callable[[], bool] | None = None,
         schedule: Schedule = GLib.timeout_add_seconds,
         cancel: Cancel = GLib.source_remove,
     ) -> None:
@@ -78,6 +79,7 @@ class ProfileSupervisor:
         self._on_attempt_pending = on_attempt_pending
         self._on_first_attempt_complete = on_first_attempt_complete
         self._attempt_ready = attempt_ready or (lambda: True)
+        self._allow_connect = allow_connect or (lambda: True)
         self._schedule = schedule
         self._cancel = cancel
         self._retry_id: int | None = None
@@ -113,6 +115,10 @@ class ProfileSupervisor:
             return
         if self.sessions.map is not None and self.sessions.pbap is not None:
             self._mark_ready()
+            return
+        # OBEX can initiate its own link independently of the bearer supervisor.
+        if not self._allow_connect():
+            self._schedule_retry(self._poll_seconds)
             return
         self._opening = True
         generation = self._generation
