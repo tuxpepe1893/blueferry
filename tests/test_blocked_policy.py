@@ -237,22 +237,3 @@ def test_isolated_property_and_live_signal(monkeypatch):
         del device, owner
         client.close()
         service.close()
-
-@pytest.mark.parametrize("hidden", [False, True])
-def test_local_reply_notice_keeps_privacy_and_returns_immediately(hidden):
-    from blueferry.sinks import libnotify as module
-
-    calls = []
-    sink = SimpleNamespace(
-        _policy=lambda: module.NO_NOTIFICATIONS if hidden else "enabled",
-        _notif=SimpleNamespace(Notify=lambda *a, **kw: calls.append((a, kw))),
-    )
-    module.LibnotifySink.handle_message_reply_failed(sink, unknown_outcome=True)
-    if hidden:
-        assert not calls
-        return
-    assert len(calls)==1
-    args, handlers = calls[0]
-    assert args[4] == "Check Messages on your iPhone before retrying."
-    handlers["reply_handler"](1)
-    handlers["error_handler"](dbus.exceptions.DBusException())

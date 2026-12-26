@@ -1,212 +1,155 @@
-"""Inline quick-reply on 1:1 incoming message popups (KDE Plasma inline-reply)."""
+"""A MAP sender alone cannot establish that a popup represents a direct chat."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from types import SimpleNamespace
 
-import blueferry.sinks.libnotify as libnotify_mod
-from blueferry import config
-from blueferry.events import SmsEvent
-from blueferry.sinks.libnotify import LibnotifySink
+import pytest
 
-
-class _FakeBus:
-    def list_names(self) -> list[str]:
-        return []
-
-    def add_signal_receiver(self, *_args, **_kwargs):
-        class _Sub:
-            def remove(self) -> None:
-                return None
-
-        return _Sub()
+from blueferry import config, event_dispatcher
+from blueferry.ancs.constants import MESSAGES_APP_ID
+from blueferry.ancs.events import AncsEvent
+from blueferry.calls.model import CallEvent
+from blueferry.obex.map_events import MapEventListener
+from blueferry.sinks import libnotify
+from blueferry.threads import build_threads
+from tests.test_calls_notifications import _record
+from tests.test_calls_quick_reply_notifications import _reply_sink
 
 
-class _FakeNotif:
-    def __init__(self) -> None:
-        self.calls: list[tuple] = []
-        self._next_id = 100
-
-    def Notify(self, *args, **_kwargs):
-        self.calls.append(args)
-        self._next_id += 1
-        return self._next_id
-
-    def CloseNotification(self, *_args, **_kwargs):
-        return None
-
-
-def _sink(
-    monkeypatch, *, inline: bool = True, replies: list[tuple] | None = None,
-) -> tuple[LibnotifySink, list[tuple]]:
-    monkeypatch.setattr(libnotify_mod, "get_session_bus", lambda: _FakeBus())
-    recorded = replies if replies is not None else []
-    sink = LibnotifySink.__new__(LibnotifySink)
-    sink._notif = _FakeNotif()
-    sink._pending = {}
-    sink._msg_subs = {}
+@pytest.fixture
+def popups(monkeypatch):
+    """Drive the production listener and dispatcher, with no bus or client."""
+    opened = []
+    messages = []
+    sink, calls = _reply_sink(inline=True)
     sink._open_messages = {}
     sink._message_popups = {}
-    sink._message_reply_targets = {}
-    sink._call_notifications = {}
-    sink._call_popups = {}
-    sink._call_shown = {}
-    sink._call_starts = {}
-    sink._call_reply_texts = {}
     sink._activation_tokens = {}
-    sink._open_apps = {}
-    sink._click_ids = {}
-    sink._dismissed_clicks = {}
-    sink._ancs_actions = {}
-    sink._ancs_retries = {}
-    sink._ancs_popups = {}
-    sink._plugin_popups = {}
-    sink._notification_policy = None
-    sink._contacts_only_notifications = None
-    sink._contact_photo = None
-    sink._on_open_message = None
-    sink._on_message_reply = lambda *args: recorded.append(args)
-    sink._on_call_action = None
-    sink._defer_mark_read = lambda _path: None
-    sink._server_actions = True
-    sink._server_inline_reply = inline
-    return sink, recorded
-
-
-def _sms(**overrides) -> SmsEvent:
-    fields = dict(
-        kind="sms_received",
-        handle="message1",
-        sender_address="+15551234567",
-        sender_phone_norm="15551234567",
-        contact_name="Alice",
-        body="Hey there",
-        timestamp=datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc),
-        is_read=False,
-        message_path="/org/bluez/obex/client/session0/message1",
-    )
-    fields.update(overrides)
-    return SmsEvent(**fields)
-
-
-def test_direct_phone_message_offers_inline_reply_and_sends_text(monkeypatch) -> None:
     monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
-    sink, recorded = _sink(monkeypatch, inline=True)
+    monkeypatch.setattr(libnotify, "get_session_bus", lambda: SimpleNamespace(
+        list_names=lambda: [],
+        add_signal_receiver=lambda *args, **kwargs: SimpleNamespace(remove=lambda: None),
+    ))
+    monkeypatch.setattr(libnotify, "select_client", lambda _names: None)
+    monkeypatch.setattr(event_dispatcher, "request_message_activation",
+                        lambda handle, token: opened.append((handle, token)))
 
-    sink.handle(_sms())
+    def factory(**options):
+        sink._on_open_message = options["on_open_message"]
+        return sink
 
-    notify = sink._notif.calls[0]
-    assert list(notify[5]) == ["default", "Open conversation", "inline-reply", "Reply…"]
-    assert notify[6]["x-kde-reply-placeholder-text"] == "Reply to Alice"
-
-    sink._on_replied(101, "  On my way!  ")
-    # One-shot per popup, blank and unknown ids ignored.
-    sink._on_replied(101, "Duplicate")
-    sink._on_replied(999, "Unknown")
-
-    assert recorded == [
-        ("+15551234567", "On my way!", "/org/bluez/obex/client/session0/message1"),
-    ]
-
-
-def test_direct_apple_id_email_message_offers_inline_reply(monkeypatch) -> None:
-    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
-    sink, recorded = _sink(monkeypatch, inline=True)
-
-    sink.handle(_sms(sender_address="alice@icloud.com", sender_phone_norm=None))
-    sink._on_replied(101, "Sounds good")
-
-    assert recorded == [
-        ("alice@icloud.com", "Sounds good", "/org/bluez/obex/client/session0/message1"),
-    ]
-
-
-def test_inline_reply_skipped_for_groups_shortcodes_hidden_content_and_non_inline_servers(
-    monkeypatch,
-) -> None:
-    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
-
-    group_sink, _ = _sink(monkeypatch, inline=True)
-    group_sink.handle(_sms(group_key="named:Family", group_name="Family"))
-    assert "inline-reply" not in list(group_sink._notif.calls[0][5])
-
-    unnamed_group_sink, _ = _sink(monkeypatch, inline=True)
-    unnamed_group_sink.handle(_sms(group_members=["Alice", "Bob"]))
-    assert "inline-reply" not in list(unnamed_group_sink._notif.calls[0][5])
-
-    shortcode_sink, _ = _sink(monkeypatch, inline=True)
-    shortcode_sink.handle(_sms(sender_alphanumeric="BANKOTP"))
-    assert "inline-reply" not in list(shortcode_sink._notif.calls[0][5])
-
-    non_inline_sink, _ = _sink(monkeypatch, inline=False)
-    non_inline_sink.handle(_sms())
-    assert "inline-reply" not in list(non_inline_sink._notif.calls[0][5])
-
-    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", False)
-    private_sink, _ = _sink(monkeypatch, inline=True)
-    private_sink.handle(_sms())
-    assert "inline-reply" not in list(private_sink._notif.calls[0][5])
-
-
-def test_closed_popup_drops_inline_reply_target(monkeypatch) -> None:
-    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
-    sink, recorded = _sink(monkeypatch, inline=True)
-
-    sink.handle(_sms())
-    sink._on_closed(101, 1)
-    sink._on_replied(101, "Too late")
-
-    assert recorded == []
-
-
-def test_overlong_and_failed_message_replies_show_content_free_notices(monkeypatch) -> None:
-    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
-    sink, recorded = _sink(monkeypatch, inline=True)
-
-    sink.handle(_sms())
-    sink._on_replied(101, "x" * 1001)
-
-    assert recorded == []
-    notice = sink._notif.calls[-1]
-    assert "1000" in notice[4]
-    assert "+15551234567" not in notice[4]
-
-    sink.handle_message_reply_failed(unknown_outcome=True)
-    assert "Check Messages" in sink._notif.calls[-1][4]
-
-    quiet, _ = _sink(monkeypatch, inline=True)
-    quiet._notification_policy = lambda: "none"
-    quiet.handle_message_reply_failed()
-    assert quiet._notif.calls == []
-
-
-def test_event_dispatcher_wires_on_message_reply_and_failure_notice() -> None:
-    from blueferry.event_dispatcher import EventDispatcher
-
-    captured: dict[str, object] = {}
-    failed_calls: list[bool] = []
-
-    class _FakeSink:
-        name = "libnotify"
-
-        def handle_message_reply_failed(self, *, unknown_outcome: bool = False) -> None:
-            failed_calls.append(unknown_outcome)
-
-    def _factory(**kwargs):
-        captured.update(kwargs)
-        return _FakeSink()
-
-    def _reply_cb(recipient: str, text: str, path: str | None) -> None:
-        return None
-
-    dispatcher = EventDispatcher(
-        contacts=object(),
-        defer_mark_read=lambda _p: None,
-        on_message_reply=_reply_cb,
-        notification_sink_factory=_factory,
+    dispatcher = event_dispatcher.EventDispatcher(
+        contacts=object(), defer_mark_read=lambda _path: None,
+        notification_sink_factory=factory,
     )
     dispatcher._setup_complete = True
-    assert dispatcher._ensure_libnotify_sink() is True
-    assert captured["on_message_reply"] is _reply_cb
+    assert dispatcher._ensure_libnotify_sink()
 
-    dispatcher.message_reply_failed(unknown_outcome=True)
-    assert failed_calls == [True]
+    def deliver(event):
+        messages.append(event)
+        dispatcher.message(event)
+
+    listener = MapEventListener(
+        SimpleNamespace(map=None), deliver, submit_obex=lambda *_args, **_kw: None,
+        resolve_contact=lambda _address: "Contact",
+    )
+    listener._running = True
+
+    def incoming(handle="message1", address="+12025550120"):
+        path = f"/session/{handle}" if handle else None
+        listener._fetched(handle, path, {}, SimpleNamespace(
+            sender_address=address, sender_name=None, body="Same words", status="UNREAD",
+        ))
+        return messages[-1]
+
+    return SimpleNamespace(sink=sink, incoming=incoming, opened=opened, calls=calls)
+
+
+def notification(message, subtitle):
+    return AncsEvent(
+        notification_id=1, app_id=MESSAGES_APP_ID, app_name="Messages",
+        title="Contact", subtitle=subtitle, body=message.body, seen_at=message.seen_at,
+    ).correlation_dict()
+
+
+@pytest.mark.parametrize("subtitle", ["Team", "To you & Other"])
+def test_late_group_evidence_changes_an_apparently_direct_thread(popups, subtitle):
+    event = popups.incoming()
+    before, = build_threads([event.to_dict()])
+    assert before["reply_ready"] and not before["is_group"]
+    assert list(popups.sink._notif.calls[0][5]) == ["default", "Open conversation"]
+    after, = build_threads([event.to_dict(), notification(event, subtitle)])
+    assert after["is_group"]
+    popups.sink._on_replied(41, "typed before the update")
+    assert popups.calls == [] and popups.opened == []
+    popups.sink._on_activation_token(41, "once")
+    popups.sink._on_action(41, "default")
+    assert popups.opened == [(event.handle, "once")]
+
+
+def test_empty_subtitle_does_not_identify_a_direct_conversation(popups):
+    event = popups.incoming()
+    thread, = build_threads([event.to_dict(), notification(event, "")])
+    assert thread["reply_ready"] and not thread["is_group"]
+    assert "inline-reply" not in popups.sink._notif.calls[0][5]
+    assert "x-kde-reply-placeholder-text" not in popups.sink._notif.calls[0][6]
+
+
+def test_repeated_body_is_ambiguous_and_clicks_keep_the_original_handle(popups):
+    events = [popups.incoming("message1"), popups.incoming("message2")]
+    thread, = build_threads([*(e.to_dict() for e in events), notification(events[0], "Team")])
+    assert thread["group_ambiguous"] and not thread["reply_ready"]
+    for nid in (42, 41):
+        popups.sink._on_replied(nid, "no automatic destination")
+        popups.sink._on_action(nid, "default")
+    assert popups.opened == [("message2", ""), ("message1", "")]
+    assert not popups.calls
+
+
+@pytest.mark.parametrize("address", ["+12025550120", "person@example.invalid", "+", "12", "123456", "(12", "a..b@example.invalid"])
+def test_no_destination_is_inferred_from_the_sender(popups, address):
+    popups.incoming(address=address)
+    assert "inline-reply" not in popups.sink._notif.calls[0][5]
+    popups.sink._on_replied(41, "no destination")
+    assert popups.calls == [] and popups.opened == []
+
+
+def test_untracked_events_cannot_accumulate_reply_actions(popups):
+    for _ in range(12):
+        popups.incoming(handle="")
+    assert not popups.sink._open_messages and not popups.sink._pending
+    assert all(not call[5] for call in popups.sink._notif.calls)
+
+
+def test_popup_eviction_and_close_retire_clicks(popups, monkeypatch):
+    monkeypatch.setattr(libnotify, "MAX_DESKTOP_MESSAGE_TRACKERS", 1)
+    sink = popups.sink
+    popups.incoming("first")
+    sink._on_activation_token(41, "one")
+    popups.incoming("second")
+    assert 41 not in sink._activation_tokens
+    assert set(sink._open_messages) == set(sink._pending) == {42}
+    sink._on_replied(41, "obsolete")
+    sink._on_action(41, "default")
+    sink._on_closed(42, 1)
+    sink._on_action(42, "default")
+    popups.incoming("last")
+    sink.close()
+    sink._on_replied(43, "closed")
+    sink._on_action(43, "default")
+    assert not sink._open_messages and not sink._pending and not sink._msg_subs
+    assert not popups.opened and not popups.calls
+
+
+def test_private_content_and_ringing_call_keep_distinct_actions(popups, monkeypatch):
+    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", False)
+    event = popups.incoming()
+    sink = popups.sink
+    assert event.body not in sink._notif.calls[0][4]
+    sink.handle_call(CallEvent("call_incoming", _record()))
+    sink._on_replied(41, "message")
+    assert popups.calls == []
+    sink._on_replied(42, "x" * 1001)
+    assert popups.calls == []
+    sink._on_replied(42, "corrected")
+    assert popups.calls == [("voicecall01", "decline-message", "corrected")]

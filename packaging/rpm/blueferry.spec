@@ -1,6 +1,6 @@
 Name:           blueferry-backend
 Version:        0.9.1
-Release:        1%{?dist}.blocked1
+Release:        1%{?dist}
 Summary:        iPhone Bluetooth bridge backend, daemon, and CLI
 License:        GPL-2.0-or-later AND MIT AND BSD-2-Clause AND PSF-2.0
 URL:            https://github.com/erikwb/blueferry
