@@ -161,7 +161,7 @@ def test_late_keyring_restores_contacts_history_and_message_retention(tmp_path, 
     contacts = ContactsResolver(storage=storage)
     sink = SqliteSink(storage=storage)
     status_changes = []
-    operations = BackendOperations(SimpleNamespace(), BackendDependencies(
+    operations = BackendOperations(SimpleNamespace(map=None), BackendDependencies(
         storage=storage, contacts=contacts,
         on_storage_changed=lambda: status_changes.append(storage.status),
     ))

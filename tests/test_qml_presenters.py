@@ -2342,6 +2342,8 @@ def test_read_sync_requires_visible_active_conversation(qml_engine, relative_pat
         var calls = [];
         var threads = [{key: "one", unread: true}];
         var selectedThreadKey = "one";
+        var notificationHandle = "";
+        var notificationNeedsSelection = false;
         var bridge = {threads: threads, markThreadRead: function(key) { calls.push(key); }};
         var backendBridge = {request: function(method, args) { calls.push(args.thread_key); }};
         var window = {visible: true};
@@ -10128,3 +10130,8 @@ def test_qt_thread_switch_and_read_refresh_keep_both_viewports(qml_engine, setti
     window.setProperty("focusedMessageHandle", "10")
     QTest.qWait(100)
     assert _evaluate(qml_engine, "timeline.itemAt(1, timeline.contentY + timeline.height / 2).modelData.handle") == "10"
+    # A hit can overlap the midpoint even when late bubble layout shifted it.
+    assert abs(_evaluate(qml_engine, """(function() {
+        const hit = timeline.itemAt(1, timeline.contentY + timeline.height / 2)
+        return hit.y + hit.height / 2 - (timeline.contentY + timeline.height / 2)
+    })()""")) <= 1

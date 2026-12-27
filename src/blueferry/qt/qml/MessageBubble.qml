@@ -51,6 +51,8 @@ Rectangle {
 
     ColumnLayout {
         id: bodyColumn
+        // Give ListView the measured row height before it centers a distant hit.
+        Component.onCompleted: ensurePolished()
         anchors.fill: parent
         anchors.margins: root.inset
         spacing: Kirigami.Units.smallSpacing / 2

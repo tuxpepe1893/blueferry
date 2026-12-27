@@ -1,6 +1,6 @@
 Name:           blueferry-backend
 Version:        0.9.1
-Release:        1%{?dist}.j715.1
+Release:        1%{?dist}.j715.3
 Summary:        iPhone Bluetooth bridge backend, daemon, and CLI
 License:        GPL-2.0-or-later AND MIT AND BSD-2-Clause AND PSF-2.0
 URL:            https://github.com/erikwb/blueferry
@@ -251,6 +251,10 @@ fi
 %{_metainfodir}/io.weirdware.BlueFerry.Quickshell.metainfo.xml
 
 %changelog
+* Sun Dec 27 2026 J715 integration - 0.9.1-1.j715.3
+- Measure Qt message rows before centering search hits.
+- Check Qt read state and storage recovery without an active MAP session.
+
 * Sun Dec 27 2026 J715 integration - 0.9.1-1.j715.1
 - Distinguish the merged J715 backend and desktop clients from stock 0.9.1
   packages, retaining the exact backend version required by each client.
