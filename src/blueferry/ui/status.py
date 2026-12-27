@@ -54,6 +54,20 @@ from blueferry.ui.status_presenter import (
 from blueferry.ui.ui_state import UiState
 
 
+def _is_saved_device(
+    configuration: ConfigurationState | None,
+    device: PairedDevice | None,
+) -> bool:
+    if (
+        configuration is None
+        or not configuration.saved
+        or not configuration.mac
+        or device is None
+    ):
+        return False
+    return getattr(device, "mac", "").casefold() == configuration.mac.casefold()
+
+
 class SettingsDialog(Adw.PreferencesDialog):
     def __init__(
         self, client, toast=None, *, doctor_runner=None, timer=None,
@@ -512,8 +526,8 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._auto_profile_reset_row = Adw.ActionRow(
             title=_("Reset a Stuck iPhone Connection Automatically"),
             subtitle=_(
-                "Briefly disconnects the iPhone when call audio stays stuck, "
-                "at most every ten minutes."
+                "Briefly disconnects the iPhone when call audio or notifications "
+                "stay stuck, at most every ten minutes."
             ),
         )
         self._auto_profile_reset_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
@@ -868,7 +882,9 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._remove_group.set_visible(configured)
         self._device_row.set_visible(bool(self._devices))
         selected = self._selected_device()
-        self._forget_row.set_visible(bool(selected and selected.paired))
+        self._forget_row.set_visible(
+            bool(selected and selected.paired and _is_saved_device(self._configuration, selected))
+        )
         self._scan_button.set_label(_("Scan Again") if self._devices else _("Scan for iPhone"))
         if self._devices:
             self._scan_button.remove_css_class("suggested-action")
@@ -891,6 +907,15 @@ class SettingsDialog(Adw.PreferencesDialog):
             notifications_supported = (
                 notifications_supported and self._configuration.ancs_enabled
             )
+        limited_ancs = bool(
+            self._last_status.ancs_limited_controller
+            or (self._compatibility and self._compatibility.ancs_limited_controller)
+        )
+        if (
+            limited_ancs
+            and NOTIFICATION_ACCESS not in self._last_status.verified_iphone_setup
+        ):
+            notifications_supported = False
         remaining = set(
             remaining_iphone_setup_tasks(
                 self._last_status.verified_iphone_setup,
@@ -939,7 +964,14 @@ class SettingsDialog(Adw.PreferencesDialog):
         self._pair_button.set_label(
             _("Use Existing Pairing") if selected and selected.paired else _("Pair Selected iPhone")
         )
-        self._forget_button.set_sensitive(not busy and bool(selected and selected.paired))
+        self._forget_button.set_sensitive(
+            not busy
+            and bool(
+                selected
+                and selected.paired
+                and _is_saved_device(getattr(self, "_configuration", None), selected)
+            )
+        )
         self._update_phone_controls()
 
     def _selection_changed(self) -> None:
@@ -1345,19 +1377,18 @@ class SettingsDialog(Adw.PreferencesDialog):
         )
 
     def _confirm_forget(self, _button) -> None:
-        device = self._configured_device() or self._selected_device()
-        mac = (
-            self._configuration.mac
-            if self._configuration and self._configuration.configured
-            else device.mac
-            if device
-            else ""
-        )
-        if not mac:
+        if not (self._configuration and self._configuration.saved and self._configuration.mac):
             return
+        mac = self._configuration.mac
+        device = self._configured_device()
+        if device is None:
+            selected = self._selected_device()
+            if _is_saved_device(self._configuration, selected):
+                device = selected
         dialog = Adw.AlertDialog(
             heading=_("Unpair {name}?").format(name=device.name if device else _("this iPhone")),
             body=_(
+                "This removes the Bluetooth pairing from this computer. "
                 "For a clean re-pair, also forget this computer in the iPhone's Bluetooth settings."
             ),
             heading_use_markup=False,
@@ -1544,7 +1575,13 @@ class SettingsDialog(Adw.PreferencesDialog):
             and not self._iphone_setup_group.get_visible()
             and not reconnect_view(values).attention
         )
-        limited_ancs = bool(status.ancs_limited_controller)
+        limited_ancs = bool(
+            status.ancs_limited_controller
+            or (self._compatibility and self._compatibility.ancs_limited_controller)
+        )
+        controller_vendor = status.controller_vendor or (
+            self._compatibility.controller_vendor if self._compatibility else ""
+        )
         if ancs_connected:
             ancs_subtitle = _("Connected")
         elif limited_ancs:
@@ -1560,7 +1597,7 @@ class SettingsDialog(Adw.PreferencesDialog):
             ancs_unavailable_detail(
                 status=values,
                 limited=limited_ancs,
-                vendor=status.controller_vendor,
+                vendor=controller_vendor,
             )
         )
         self._ancs_recovery_label.set_visible(show_ancs_recovery)

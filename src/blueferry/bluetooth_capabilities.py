@@ -4,7 +4,7 @@ from __future__ import annotations
 import fnmatch
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
 
@@ -37,7 +37,12 @@ _BT_COMPANIES = {
 
 # These vendors usually expose LE + advertising, but iOS ANCS pairing
 # does not complete on them. Messages and contacts still work.
-ANCS_LIMITED_VENDORS = frozenset({"realtek", "broadcom", "cypress"})
+_LIMITED_VENDOR_NAMES = {
+    "realtek": "Realtek",
+    "broadcom": "Broadcom",
+    "cypress": "Cypress",
+}
+ANCS_LIMITED_VENDORS = frozenset(_LIMITED_VENDOR_NAMES)
 
 # Adapter-specific client defaults; users can still select Connect-first explicitly.
 _EXPLICIT_PAIRING_USB_IDS = frozenset({
@@ -53,6 +58,40 @@ def ancs_limited_vendor(vendor: object) -> bool:
     return str(vendor or "").strip().casefold() in ANCS_LIMITED_VENDORS
 
 
+def _limited_vendor_name(value: object) -> str:
+    folded = str(value or "").strip().casefold()
+    if not folded:
+        return ""
+    for token in re.findall(r"[a-z]+", folded):
+        name = _LIMITED_VENDOR_NAMES.get(token)
+        if name:
+            return name
+    return ""
+
+
+def controller_vendor_status(hardware: Mapping[str, object]) -> tuple[str, bool]:
+    """Return ``(vendor, ancs_limited)`` for a probed controller.
+
+    OEM modules (such as AzureWave ``13d3:*``) can carry Realtek, Broadcom,
+    or MediaTek silicon under the integrator's USB vendor ID. Prefer the
+    Bluetooth SIG company ID when known, then fall back to the bus vendor
+    and USB manufacturer string so daemon startup (which avoids running
+    ``btmgmt``) still recognizes rebranded Realtek/Broadcom radios.
+    """
+    vendor = str(hardware.get("vendor") or "").strip()
+    manufacturer_id = hardware.get("manufacturer_id")
+    if isinstance(manufacturer_id, int) and not isinstance(manufacturer_id, bool):
+        company = _BT_COMPANIES.get(manufacturer_id)
+        if company:
+            limited = ancs_limited_vendor(company)
+            return (company if limited else (vendor or company)), limited
+    for candidate in (vendor, hardware.get("usb_manufacturer")):
+        limited_name = _limited_vendor_name(candidate)
+        if limited_name:
+            return limited_name, True
+    return vendor, False
+
+
 # USB/PCI IDs whose sysfs product string is generic (e.g. Wireless_Device).
 _CHIPSETS = {
     "0bda:8771": "RTL8761BU",
@@ -63,6 +102,7 @@ _CHIPSETS = {
     "0bda:c85a": "RTL8852CE",
     "0e8d:7922": "MT7922",
     "0e8d:7961": "MT7921",
+    "0e8d:e616": "MT7922",
     "10ec:8852": "RTL8852AE",
     "10ec:b852": "RTL8852BE",
     "10ec:c852": "RTL8852CE",
@@ -603,6 +643,9 @@ _MIN_BLUEZ_BEARER_API = (5, 86)
 # The bearer interfaces first appeared here, without working methods.
 _MIN_BLUEZ_BEARER_INTERFACES = (5, 84)
 _MIN_BLUEZ_HFP_PLUGIN = (5, 87)
+# BlueZ obexd/client/session.c passed (tx_mtu, rx_mtu) swapped to g_obex_new()
+# until commit 99abc8a9e1 ("obexd: client: Fix connect RX MTU", BlueZ 5.84).
+_MIN_BLUEZ_OBEX_MTU_FIX = (5, 84)
 
 
 def _bluez_version_tuple(version: object) -> tuple[int, ...] | None:
@@ -639,6 +682,18 @@ def bluez_lacks_bearer_interfaces(version: object) -> bool:
     """
     parsed = _bluez_version_tuple(version)
     return parsed is not None and parsed < _MIN_BLUEZ_BEARER_INTERFACES
+
+
+def bluez_obex_mtu_swapped(version: object) -> bool:
+    """Return whether this BlueZ predates the obexd RX/TX MTU swap fix (5.84).
+
+    Before BlueZ 5.84 (commit 99abc8a9e1), ``obexd/client/session.c`` passed
+    ``tx_mtu`` and ``rx_mtu`` in reversed order to ``g_obex_new()``. Against an
+    iPhone's 672-byte L2CAP output MTU, gobex tries to send larger unfragmented
+    OBEX PUT packets and fails with ``EMSGSIZE`` ("Message too long").
+    """
+    parsed = _bluez_version_tuple(version)
+    return parsed is not None and parsed < _MIN_BLUEZ_OBEX_MTU_FIX
 
 
 def bluez_stack(
@@ -884,7 +939,7 @@ def compatibility(
         )
     _available, _supported, _current, _error, identity, fields = inspected[str(chosen)]
     hardware = hardware_by_name.get(str(chosen), {})
-    vendor = str(hardware.get("vendor") or "")
+    vendor, ancs_limited = controller_vendor_status(hardware)
     result: dict[str, object] = {
         "adapter": chosen,
         **fields,
@@ -892,7 +947,7 @@ def compatibility(
         "adapters": options,
         "controller_mode": controller_mode,
         "controller_vendor": vendor,
-        "ancs_limited_controller": ancs_limited_vendor(vendor),
+        "ancs_limited_controller": ancs_limited,
         "explicit_pairing_default": (
             str(hardware.get("usb_id") or "").casefold() in _EXPLICIT_PAIRING_USB_IDS
         ),
