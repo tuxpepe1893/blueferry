@@ -128,6 +128,10 @@ class MessagesService(StrictObject):
             self._projection_worker.submit, ready, failure,
         )
 
+    def refresh_conversations(self, ready, failure) -> None:
+        """Refresh the conversation projection off the GLib main loop."""
+        self._refresh_conversations(ready, failure)
+
     @dbus.service.method(
         IFACE, in_signature="ss", out_signature="s",
         async_callbacks=("reply_handler", "error_handler"),

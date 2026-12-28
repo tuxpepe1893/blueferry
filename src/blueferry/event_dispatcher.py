@@ -7,6 +7,7 @@ import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from datetime import datetime, timezone
 from hashlib import blake2b
 
 from gi.repository import GLib
@@ -15,14 +16,18 @@ from blueferry import config
 from blueferry.ancs.constants import MESSAGES_APP_ID
 from blueferry.bus import get_session_bus
 from blueferry.client_activation import request_message_activation
-from blueferry.events import sms_group_sent_event, sms_sent_event
+from blueferry.events import SmsEvent, sms_group_sent_event, sms_sent_event
+from blueferry.grouping import CORRELATION_WINDOW_SECONDS
 from blueferry.limits import MAX_ANCS_FINGERPRINTS
 from blueferry.notification_open import request_open_target
+from blueferry.otp_context import OtpContext
 from blueferry.sinks import Sink
 from blueferry.sinks.libnotify import LibnotifySink
 from blueferry.sinks.sqlite import SqliteSink
 
 _OTP_SINK_NAME = "otp-clipboard"
+_MAX_LIVE_REPLY_HANDLES = 128
+_MAX_BLOCKED_REPLY_HANDLES = 256
 
 
 def _default_otp_sink(
@@ -94,7 +99,8 @@ class EventDispatcher:
         ancs_app_seen: Callable[[str, str], None] | None = None,
         ancs_app_muted: Callable[[str], bool] | None = None,
         on_call_action: Callable[..., None] | None = None,
-        on_message_reply: Callable[[str, str, str | None], None] | None = None,
+        on_message_reply: Callable[[str, str, str, str | None], None] | None = None,
+        inline_reply_enabled: Callable[[], bool] | None = None,
         quick_replies: Callable[[], list[str]] | None = None,
         plugin_action=None,
         notification_sink_factory: Callable[..., Sink] = LibnotifySink,
@@ -102,6 +108,7 @@ class EventDispatcher:
         otp_sink_factory: Callable[..., Sink] = _default_otp_sink,
         resolve_otp_metadata=None,
         session_bus=None,
+        now: Callable[[], datetime] | None = None,
         schedule: Callable[[int, Callable[[], bool]], int] = GLib.timeout_add_seconds,
         cancel: Callable[[int], object] = GLib.source_remove,
     ) -> None:
@@ -123,6 +130,7 @@ class EventDispatcher:
         self.ancs_app_muted = ancs_app_muted
         self.on_call_action = on_call_action
         self.on_message_reply = on_message_reply
+        self.inline_reply_enabled = inline_reply_enabled
         # The texts a ringing-call popup may offer for declining with a message.
         self.quick_replies = quick_replies
         # Click on a plugin popup's button (plugin_notify.PluginPopups.invoke).
@@ -132,6 +140,11 @@ class EventDispatcher:
         self._otp_sink_factory = otp_sink_factory
         self._resolve_otp_metadata = resolve_otp_metadata
         self._session_bus = session_bus
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._message_context = OtpContext(self._now)
+        self._live_reply_events: OrderedDict[str, SmsEvent] = OrderedDict()
+        self._direct_reply_handles: set[str] = set()
+        self._blocked_reply_handles: OrderedDict[str, None] = OrderedDict()
         self._schedule = schedule
         self._cancel = cancel
         self._notification_owner_match = None
@@ -174,6 +187,10 @@ class EventDispatcher:
         self._fan_out("close_all_call_notifications")
         self._remove_libnotify_sink(log_change=False)
         self._remove_sinks(_OTP_SINK_NAME)
+        self._message_context.clear()
+        self._live_reply_events.clear()
+        self._direct_reply_handles.clear()
+        self._blocked_reply_handles.clear()
 
     def _ensure_otp_sink(self) -> None:
         """Add the opt-in one-time code clipboard sink."""
@@ -275,6 +292,10 @@ class EventDispatcher:
             options["quick_replies"] = self.quick_replies
         if self.on_message_reply is not None:
             options["on_message_reply"] = self.on_message_reply
+            options["message_context"] = self._message_context
+            options["now"] = self._now
+            if self.inline_reply_enabled is not None:
+                options["inline_reply_enabled"] = self.inline_reply_enabled
         if self.ancs_app_muted is not None:
             options["app_muted"] = self.ancs_app_muted
         try:
@@ -401,16 +422,65 @@ class EventDispatcher:
             except Exception:
                 log.exception("sink %s failed in handle_call_reply_failed", sink.name)
 
-    def message_reply_failed(self, *, unknown_outcome: bool = False) -> None:
+    def message_reply_failed(
+        self, *, unknown_outcome: bool = False, needs_review: bool = False,
+    ) -> None:
         """A typed reply from a message popup was not sent; tell the user."""
         for sink in self.sinks:
             handler = getattr(sink, "handle_message_reply_failed", None)
             if handler is None:
                 continue
             try:
-                handler(unknown_outcome=unknown_outcome)
+                handler(unknown_outcome=unknown_outcome, needs_review=needs_review)
             except Exception:
                 log.exception("sink %s failed in handle_message_reply_failed", sink.name)
+
+    def _block_reply_handle(self, handle: str) -> None:
+        self._blocked_reply_handles[handle] = None
+        self._blocked_reply_handles.move_to_end(handle)
+        while len(self._blocked_reply_handles) > _MAX_BLOCKED_REPLY_HANDLES:
+            self._blocked_reply_handles.popitem(last=False)
+
+    def _latch_unsafe_reply_handles(self) -> None:
+        now = self._now()
+        for handle, event in list(self._live_reply_events.items()):
+            if self._message_context.is_group(event):
+                self._block_reply_handle(handle)
+                continue
+            try:
+                age = abs((now - event.seen_at).total_seconds())
+            except TypeError:
+                self._block_reply_handle(handle)
+                continue
+            if age > CORRELATION_WINDOW_SECONDS:
+                continue
+            if self._message_context.is_direct_person(event):
+                self._direct_reply_handles.add(handle)
+            elif handle in self._direct_reply_handles:
+                # Previously appeared 1:1, now ambiguous or conflicted.
+                self._block_reply_handle(handle)
+
+    def message_reply_blocked(self, handle: str) -> bool:
+        """Whether live MAP/ANCS context marks ``handle`` unsafe for 1:1 reply."""
+        if not handle or handle in self._blocked_reply_handles:
+            return True
+        event = self._live_reply_events.get(handle)
+        if event is None:
+            return False
+        if self._message_context.is_group(event):
+            self._block_reply_handle(handle)
+            return True
+        now = self._now()
+        try:
+            age = abs((now - event.seen_at).total_seconds())
+        except TypeError:
+            return True
+        if age <= CORRELATION_WINDOW_SECONDS:
+            if not self._message_context.is_direct_person(event):
+                return True
+            self._direct_reply_handles.add(handle)
+            return False
+        return handle not in self._direct_reply_handles
 
     def notification_policy_changed(self) -> None:
         """Let sinks apply a new notification policy to popups already open."""
@@ -447,6 +517,16 @@ class EventDispatcher:
         ``persist=False`` skips history: a live copy of a message that the
         missed-message backfill already stored still notifies, once.
         """
+        if getattr(event, "kind", "") == "sms_received":
+            self._message_context.message(event)
+            handle = str(getattr(event, "handle", "") or "")
+            if isinstance(event, SmsEvent) and handle:
+                self._live_reply_events[handle] = event
+                self._live_reply_events.move_to_end(handle)
+                while len(self._live_reply_events) > _MAX_LIVE_REPLY_HANDLES:
+                    dropped, _ev = self._live_reply_events.popitem(last=False)
+                    self._direct_reply_handles.discard(dropped)
+            self._latch_unsafe_reply_handles()
         if getattr(event, "kind", "") == "sms_received" and self.on_incoming_message is not None:
             self.on_incoming_message()
         for sink in self.sinks:
@@ -595,6 +675,9 @@ class EventDispatcher:
         self._seen_ancs.move_to_end(fingerprint)
         while len(self._seen_ancs) > MAX_ANCS_FINGERPRINTS:
             self._seen_ancs.popitem(last=False)
+        if event.app_id == MESSAGES_APP_ID:
+            self._message_context.ancs(event)
+            self._latch_unsafe_reply_handles()
         if event.app_id != MESSAGES_APP_ID and self.ancs_app_seen is not None:
             try:
                 self.ancs_app_seen(event.app_id, event.app_name)

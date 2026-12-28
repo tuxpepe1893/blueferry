@@ -4,6 +4,14 @@
 
 ### Added
 
+- Desktop inline quick-reply on incoming 1:1 message popups on notification
+  servers that advertise `inline-reply` (such as KDE Plasma, #482): when
+  notification content is visible, local history is enabled, and live Messages
+  ANCS correlation positively identifies a direct phone or Apple ID
+  conversation, the popup offers **Reply…** alongside **Open conversation**.
+  Replies re-resolve the message's conversation before sending and fail closed
+  to **Open conversation** whenever context is missing, ambiguous, a group
+  chat, a shortcode, or no longer reply-ready.
 - Plugin levels at a glance (plugin API 1.7, `blueferry-plugin-api`
   1.7.0): a card item may carry a `glance`, a short plain-text level such
   as "100 %" (at most 20 characters). The clients show the item's icon and

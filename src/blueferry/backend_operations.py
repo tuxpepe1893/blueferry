@@ -30,7 +30,7 @@ from blueferry.errors import (
     OperationFailedError,
     SendOutcomeUnknownError,
 )
-from blueferry.events import canonical_address
+from blueferry.events import canonical_address, normalize_phone
 from blueferry.features import FeatureSettings
 from blueferry.global_search import ThreadSearchIndex, normalize_query, search_calls
 from blueferry.grouping import (
@@ -701,6 +701,121 @@ class BackendOperations:
         if len(thread["recipients"]) != 1:
             raise NotReadyError("one-to-one thread has an invalid recipient set")
         return thread, [thread["recipients"][0]], None
+
+    def send_direct_message_reply(
+        self,
+        handle: str,
+        expected_recipient: str,
+        body: str,
+        success: Success,
+        failure: Failure,
+        *,
+        refresh: Callable[[Callable[[], None], Failure], None] | None = None,
+        check_allowed: Callable[[], bool] | None = None,
+    ) -> None:
+        """Queue a 1:1 popup reply, re-resolving its message handle before send."""
+        if not handle.strip():
+            raise InvalidArgumentsError("message handle must be non-empty")
+        self._validate_body(body)
+        try:
+            expected_normalized = validate_recipient(expected_recipient)
+        except InvalidRecipient as error:
+            raise InvalidArgumentsError(str(error)) from error
+        if "@" not in expected_normalized and normalize_phone(expected_normalized) is None:
+            raise InvalidArgumentsError("shortcodes are not eligible for inline replies")
+        if check_allowed is not None and not check_allowed():
+            raise ConfirmationRequiredError(
+                "message is no longer eligible for direct inline reply"
+            )
+        accepted_thread, accepted_recipient = self._direct_reply_route(
+            handle, expected_normalized,
+        )
+        accepted_key = str(accepted_thread["key"])
+
+        def send() -> None:
+            try:
+                if check_allowed is not None and not check_allowed():
+                    raise ConfirmationRequiredError(
+                        "message is no longer eligible for direct inline reply"
+                    )
+                thread, recipient = self._direct_reply_route(
+                    handle, expected_normalized,
+                )
+            except Exception as error:
+                failure(error)
+                return
+            if str(thread["key"]) != accepted_key or recipient != accepted_recipient:
+                failure(ConfirmationRequiredError(
+                    "the conversation changed; review it before sending"
+                ))
+                return
+            self._queue_send(recipient, body, success, failure)
+
+        def dequeued(_result: object) -> None:
+            if refresh is None:
+                send()
+            else:
+                refresh(send, failure)
+
+        self._queue(lambda: None, dequeued, failure)
+
+    def _direct_reply_route(
+        self, handle: str, expected_recipient: str,
+    ) -> tuple[dict, str]:
+        """Resolve a live popup message handle to a verified 1:1 thread.
+
+        Fails closed whenever the message is absent from local history, belongs
+        to a group or ambiguous conversation, is not reply-ready, targets an
+        alphanumeric or numeric shortcode, or no longer matches the recipient
+        shown on the popup.
+        """
+        expected_identity = canonical_address(expected_recipient)
+        if expected_identity is None:
+            raise InvalidArgumentsError("recipient must be a valid address")
+        matches = [
+            thread for thread in self._conversations.threads()
+            if any(
+                not message.get("outgoing")
+                and str(message.get("handle") or "") == handle
+                for message in thread.get("messages", ())
+            )
+        ]
+        if len(matches) != 1:
+            raise ConfirmationRequiredError(
+                "conversation could not be verified for direct reply"
+            )
+        thread = matches[0]
+        key = str(thread.get("key") or "")
+        if (
+            thread.get("is_group")
+            or thread.get("group_ambiguous")
+            or not thread.get("reply_ready")
+            or key.startswith("alphanumeric:")
+        ):
+            raise ConfirmationRequiredError(
+                "conversation is not a reply-ready direct thread"
+            )
+        recipients = thread.get("recipients") or []
+        if len(recipients) != 1:
+            raise ConfirmationRequiredError(
+                "one-to-one thread has an invalid recipient set"
+            )
+        try:
+            normalized = validate_recipient(str(recipients[0]))
+        except InvalidRecipient as error:
+            raise ConfirmationRequiredError(
+                f"thread has an invalid recipient: {error}"
+            ) from error
+        if "@" not in normalized and normalize_phone(normalized) is None:
+            raise ConfirmationRequiredError(
+                "shortcodes are not eligible for inline replies"
+            )
+        if canonical_address(normalized) != expected_identity:
+            raise ConfirmationRequiredError(
+                "conversation destination changed; review it before replying"
+            )
+        self._require_map()
+        return thread, normalized
 
     def list_events(self, kinds: Iterable[object], limit: int) -> list[dict]:
         raw_kinds = list(kinds)

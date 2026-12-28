@@ -13,7 +13,12 @@ from blueferry.ancs.constants import (
     MESSAGES_APP_ID,
 )
 from blueferry.ancs.events import AncsEvent
-from blueferry.events import SmsEvent, canonical_address, parse_map_timestamp
+from blueferry.events import (
+    SmsEvent,
+    canonical_address,
+    parse_map_timestamp,
+    spelled_on_keypad,
+)
 from blueferry.grouping import (
     CORRELATION_WINDOW_SECONDS,
     correlate_group_events,
@@ -60,17 +65,28 @@ class OtpContext:
                 del self._records[key]
 
     def message(self, event: SmsEvent) -> None:
-        if event.kind == "sms_received":
-            key = ("sms", event.message_path or event.handle)
-            payload = event.to_dict()
-            previous = self._records.get(key)
-            if previous and previous[1].get("is_read"):
-                payload["is_read"] = True
-            self._remember(key, payload)
+        if getattr(event, "kind", None) != "sms_received":
+            return
+        to_dict = getattr(event, "to_dict", None)
+        if not callable(to_dict):
+            return
+        key_id = getattr(event, "message_path", None) or getattr(event, "handle", None)
+        if not key_id:
+            return
+        key = ("sms", str(key_id))
+        payload = to_dict()
+        previous = self._records.get(key)
+        if previous and previous[1].get("is_read"):
+            payload["is_read"] = True
+        self._remember(key, payload)
 
     def ancs(self, event: AncsEvent) -> None:
-        if event.app_id == MESSAGES_APP_ID:
-            self._remember(("ancs", str(event.notification_id)), event.correlation_dict())
+        if getattr(event, "app_id", None) != MESSAGES_APP_ID:
+            return
+        correlation_dict = getattr(event, "correlation_dict", None)
+        if not callable(correlation_dict):
+            return
+        self._remember(("ancs", str(event.notification_id)), correlation_dict())
 
     def read(self, handle: str) -> None:
         for _arrived, record in self._records.values():
@@ -82,7 +98,11 @@ class OtpContext:
         return event.is_read or bool(stored and stored[1].get("is_read"))
 
     def is_group(self, event: SmsEvent) -> bool:
-        if event.group_key:
+        if (
+            event.group_key
+            or getattr(event, "group_name", None)
+            or getattr(event, "group_members", None)
+        ):
             return True
         self._prune()
         records = [record for _arrived, record in self._records.values()]
@@ -98,18 +118,17 @@ class OtpContext:
                 return True
         return False
 
-    def is_direct(self, event: SmsEvent) -> bool:
-        """True only when Messages ANCS has already shown a one-to-one message.
+    def direct_notification(self, event: SmsEvent) -> dict | None:
+        """Return the one Messages ANCS record proving a 1:1 message, or None.
 
-        Lets a caller skip the rest of its wait for group context. Exactly one
-        Messages notification must match this message and no other retained
-        message, carry a non-empty title with no subtitle, agree on any
-        canonical sender address, have a fresh iPhone date if present, and
-        nothing may mark it as a group. Anything less is not evidence, so the
-        caller keeps waiting.
+        Exactly one Messages notification must match this message and no other
+        retained message, carry a non-empty title with no subtitle, agree on
+        any canonical sender address or resolved contact name, have a fresh
+        iPhone date if present, and nothing may mark it as a group. Anything
+        less is not evidence.
         """
-        if self.is_group(event):
-            return False
+        if not event.handle or self.is_group(event):
+            return None
         records = [record for _arrived, record in self._records.values()]
         direct_caps = (ANCS_MESSAGE_MAX_BYTES,)
         notifications = [
@@ -118,14 +137,14 @@ class OtpContext:
             and _ancs_matches(record, event.body, event.seen_at, caps=direct_caps)
         ]
         if len(notifications) != 1:
-            return False
+            return None
         notification = notifications[0]
         title = _clean_title(notification.get("title"))
         subtitle = str(notification.get("subtitle") or "").strip()
         if not title or subtitle:
-            return False
+            return None
         if group_members_from_ancs(notification) or named_group_from_ancs(notification):
-            return False
+            return None
         title_address = canonical_address(title)
         sender_address = canonical_address(event.sender_address)
         if (
@@ -133,9 +152,16 @@ class OtpContext:
             and sender_address is not None
             and title_address != sender_address
         ):
-            return False
+            return None
+        trusted_name = _clean_title(event.contact_name)
+        if (
+            title_address is None
+            and trusted_name
+            and title.casefold() != trusted_name.casefold()
+        ):
+            return None
         if not _notification_date_is_fresh(notification, event, self._now()):
-            return False
+            return None
         messages = [
             record for record in records
             if record.get("kind") == "sms_received"
@@ -143,7 +169,23 @@ class OtpContext:
                 notification, record.get("body"), record.get("seen_at"), caps=direct_caps,
             )
         ]
-        return len(messages) == 1 and messages[0].get("handle") == event.handle
+        if len(messages) != 1 or messages[0].get("handle") != event.handle:
+            return None
+        return notification
+
+    def is_direct(self, event: SmsEvent) -> bool:
+        """True only when Messages ANCS has already shown a one-to-one message."""
+        return self.direct_notification(event) is not None
+
+    def is_direct_person(self, event: SmsEvent) -> bool:
+        """True only for an unambiguous 1:1 non-alphanumeric direct message."""
+        if getattr(event, "sender_alphanumeric", None):
+            return False
+        notification = self.direct_notification(event)
+        if notification is None:
+            return False
+        title = _clean_title(notification.get("title"))
+        return not spelled_on_keypad(title, str(event.sender_address or ""))
 
     def clear(self) -> None:
         self._records.clear()
