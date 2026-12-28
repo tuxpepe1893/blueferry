@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TypeAlias
@@ -22,13 +23,21 @@ MESSAGE_KINDS = {"sms_received", "sms_sent"}
 CacheKey: TypeAlias = tuple[int, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ThreadProjection:
+    """Projected threads plus per-message handles that may belong to a group."""
+
+    threads: list[dict]
+    ambiguous_handles: frozenset[str] = frozenset()
+
+
 class ConversationIndex:
     """Cache the expensive history-to-thread projection until history changes."""
 
     def __init__(
         self,
         loader: Callable[[], list[dict]],
-        builder: Callable[[list[dict]], list[dict]],
+        builder: Callable[[list[dict]], list[dict] | ThreadProjection],
         *,
         source: Path | None = None,
         revision: Callable[[], CacheKey] | None = None,
@@ -43,11 +52,20 @@ class ConversationIndex:
         )
         self._signature: CacheKey | None = None
         self._threads: list[dict] | None = None
+        self._ambiguous_handles: frozenset[str] = frozenset()
         self._generation = 0
         self._loading = False
         self._waiting: list[tuple[
             Callable[[], None], Callable[[Exception], None], Callable[[], bool] | None,
         ]] = []
+
+    @staticmethod
+    def _unpack_projection(
+        built: list[dict] | ThreadProjection,
+    ) -> tuple[list[dict], frozenset[str]]:
+        if isinstance(built, ThreadProjection):
+            return built.threads, built.ambiguous_handles
+        return built, frozenset()
 
     @staticmethod
     def _file_signature(source: Path) -> tuple[int, int]:
@@ -66,6 +84,7 @@ class ConversationIndex:
         self._generation += 1
         self._signature = None
         self._threads = None
+        self._ambiguous_handles = frozenset()
 
     def prepare_async(self, submit, job_factory, on_ready, on_error, retry=None) -> None:
         """Coalesce reads and publish only a still-current projection on GLib.
@@ -103,7 +122,7 @@ class ConversationIndex:
                 return
             reject(error)
 
-        def loaded(threads: list[dict]) -> None:
+        def loaded(built: list[dict] | ThreadProjection) -> None:
             try:
                 current = generation == self._generation and signature == self._revision()
             except Exception as error:
@@ -111,7 +130,7 @@ class ConversationIndex:
                 return
             self._loading = False
             if current:
-                self._threads = threads
+                self._threads, self._ambiguous_handles = self._unpack_projection(built)
                 self._signature = signature
             waiting, self._waiting = self._waiting, []
             # Each callback may mutate history or contact state. Recheck the
@@ -132,9 +151,16 @@ class ConversationIndex:
     def threads(self) -> list[dict]:
         signature = self._revision()
         if self._threads is None or signature != self._signature:
-            self._threads = self._builder(self._loader())
+            self._threads, self._ambiguous_handles = self._unpack_projection(
+                self._builder(self._loader())
+            )
             self._signature = signature
         return self._threads
+
+    def ambiguous_handles(self) -> frozenset[str]:
+        """Handles in the current projection marked ``group_ambiguous``."""
+        self.threads()
+        return self._ambiguous_handles
 
     @property
     def cached_threads(self) -> list[dict] | None:
@@ -212,10 +238,18 @@ def build_threads(events: list[dict], resolver=None) -> list[dict]:
     Group correlation and recipient selection happen here in the backend.
     A UI receives only an opaque thread key and calls SendToThread with it.
     """
+    return build_threads_with_ambiguous_handles(events, resolver).threads
+
+
+def build_threads_with_ambiguous_handles(
+    events: list[dict], resolver=None,
+) -> ThreadProjection:
+    """Build threads while also recording per-message ``group_ambiguous`` handles."""
     correlated = correlate_group_events(events, resolver)
     by_key: dict[str, dict] = {}
     # Messages, by id(), that may have been sent to a group instead.
     maybe_group: set[int] = set()
+    ambiguous_handles: set[str] = set()
     for event in correlated:
         if event.get("kind") not in MESSAGE_KINDS:
             continue
@@ -356,6 +390,8 @@ def build_threads(events: list[dict], resolver=None) -> list[dict]:
         thread["messages"].append(message)
         if not is_group and event.get("group_ambiguous"):
             maybe_group.add(id(message))
+            if message["handle"]:
+                ambiguous_handles.add(message["handle"])
         if timestamp_order(str(message["timestamp"])) >= timestamp_order(thread["last_ts"]):
             thread["last_ts"] = message["timestamp"]
             if event.get("group_observed_sender"):
@@ -404,7 +440,10 @@ def build_threads(events: list[dict], resolver=None) -> list[dict]:
             not message.get("outgoing") and not message.get("read")
             for message in thread["messages"]
         )
-    return sort_threads(by_key.values())
+    return ThreadProjection(
+        threads=sort_threads(by_key.values()),
+        ambiguous_handles=frozenset(ambiguous_handles),
+    )
 
 
 def sort_threads(

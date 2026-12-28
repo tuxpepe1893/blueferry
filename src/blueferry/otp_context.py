@@ -59,7 +59,12 @@ class OtpContext:
             self._records.popitem(last=False)
 
     def _prune(self) -> None:
-        cutoff = self._now() - timedelta(seconds=CORRELATION_WINDOW_SECONDS)
+        # Retain records for 2x the correlation window so an ANCS record that
+        # arrived before a MAP message stays available throughout the full
+        # correlation window of that message. Per-pair matching in
+        # _ancs_matches() and correlate_group_events() still enforces
+        # CORRELATION_WINDOW_SECONDS.
+        cutoff = self._now() - timedelta(seconds=2 * CORRELATION_WINDOW_SECONDS)
         for key, (arrived, _record) in list(self._records.items()):
             if arrived < cutoff:
                 del self._records[key]

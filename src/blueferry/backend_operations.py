@@ -95,8 +95,9 @@ from blueferry.storage_security import (
 from blueferry.threads import (
     MESSAGE_KINDS,
     ConversationIndex,
+    ThreadProjection,
     bound_thread_response,
-    build_threads,
+    build_threads_with_ambiguous_handles,
     conversation_keys,
     sort_threads,
     thread_key,
@@ -432,7 +433,7 @@ class BackendOperations:
         # searches; replaced once the projection changes.
         self._search_index: ThreadSearchIndex | None = None
 
-    def _build_conversations(self, events: list[dict]) -> list[dict]:
+    def _build_conversations(self, events: list[dict]) -> ThreadProjection:
         return self._project_conversations(
             events, self.dependencies.contacts, self._starred_keys(), self._group_routes(),
         )
@@ -441,22 +442,24 @@ class BackendOperations:
     def _project_conversations(
         events: list[dict], contacts: ContactIndex | None, stars: set[str],
         routes: Sequence[dict] = (),
-    ) -> list[dict]:
+    ) -> ThreadProjection:
         # Saved rosters follow history so they override any legacy record
         # that storage preparation has not yet moved out of the archive.
-        threads = build_threads([*events, *routes], contacts)
+        projected = build_threads_with_ambiguous_handles([*events, *routes], contacts)
+        threads = projected.threads
         if not stars:
-            return threads
+            return projected
         recent = {str(event.get("handle") or "") for event in events[-MAX_CONVERSATION_EVENTS:]}
-        return [thread for thread in threads if conversation_keys(thread) & stars or any(
+        kept = [thread for thread in threads if conversation_keys(thread) & stars or any(
             message["handle"] in recent for message in thread["messages"]
         )]
+        return ThreadProjection(kept, projected.ambiguous_handles)
 
     def prepare_conversations(
         self, submit: Callable[..., object], ready: Callable[[], None], failure: Failure,
         retry: Callable[[], bool] | None = None,
     ) -> None:
-        def job_factory() -> Callable[[], list[dict]]:
+        def job_factory() -> Callable[[], ThreadProjection]:
             stars = self._starred_keys()
             routes = self._group_routes()
             contacts = self.dependencies.contacts
@@ -464,7 +467,7 @@ class BackendOperations:
             storage = self.dependencies.storage
             reader = storage.snapshot() if storage is not None else None
 
-            def project() -> list[dict]:
+            def project() -> ThreadProjection:
                 try:
                     events = read_events(
                         limit=None if stars else MAX_CONVERSATION_EVENTS,
@@ -772,8 +775,13 @@ class BackendOperations:
         expected_identity = canonical_address(expected_recipient)
         if expected_identity is None:
             raise InvalidArgumentsError("recipient must be a valid address")
+        threads = self._conversations.threads()
+        if handle in self._conversations.ambiguous_handles():
+            raise ConfirmationRequiredError(
+                "message may belong to a group conversation; review it before replying"
+            )
         matches = [
-            thread for thread in self._conversations.threads()
+            thread for thread in threads
             if any(
                 not message.get("outgoing")
                 and str(message.get("handle") or "") == handle

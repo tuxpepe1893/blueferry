@@ -18,7 +18,7 @@ from blueferry.bus import get_session_bus
 from blueferry.client_activation import request_message_activation
 from blueferry.events import SmsEvent, sms_group_sent_event, sms_sent_event
 from blueferry.grouping import CORRELATION_WINDOW_SECONDS
-from blueferry.limits import MAX_ANCS_FINGERPRINTS
+from blueferry.limits import MAX_ANCS_FINGERPRINTS, MAX_DESKTOP_MESSAGE_TRACKERS
 from blueferry.notification_open import request_open_target
 from blueferry.otp_context import OtpContext
 from blueferry.sinks import Sink
@@ -26,8 +26,8 @@ from blueferry.sinks.libnotify import LibnotifySink
 from blueferry.sinks.sqlite import SqliteSink
 
 _OTP_SINK_NAME = "otp-clipboard"
-_MAX_LIVE_REPLY_HANDLES = 128
-_MAX_BLOCKED_REPLY_HANDLES = 256
+_MAX_LIVE_REPLY_HANDLES = MAX_DESKTOP_MESSAGE_TRACKERS
+_MAX_BLOCKED_REPLY_HANDLES = max(256, MAX_DESKTOP_MESSAGE_TRACKERS)
 
 
 def _default_otp_sink(
@@ -466,7 +466,7 @@ class EventDispatcher:
             return True
         event = self._live_reply_events.get(handle)
         if event is None:
-            return False
+            return True
         if self._message_context.is_group(event):
             self._block_reply_handle(handle)
             return True

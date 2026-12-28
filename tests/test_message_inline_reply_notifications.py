@@ -549,15 +549,74 @@ def _daemon_with_operations(
     return daemon, storage, sent, deferred_read, failed_notices, queued_jobs
 
 
+def test_direct_ancs_survives_prune_within_correlation_window_and_late_group_blocks(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(config, "SHOW_NOTIFICATION_CONTENT", True)
+
+    # Direct ANCS at t=0, MAP at t=5; unrelated event + reply at t=62 (57s after MAP)
+    # must NOT prematurely expire the t=0 direct ANCS record.
+    clock = [NOW]
+    sink, recorded = _sink(monkeypatch, inline=True, now=lambda: clock[0])
+    sink.handle_ancs(_ancs(notification_id=62, body="Still direct?", seen_at=NOW))
+    clock[0] = NOW + timedelta(seconds=5)
+    t5 = clock[0]
+    sink.handle(_sms(handle="h-t5", body="Still direct?", timestamp=t5, seen_at=t5))
+    assert 101 in sink._message_reply_targets
+
+    clock[0] = NOW + timedelta(seconds=62)
+    t62 = clock[0]
+    sink.handle_ancs(
+        _ancs(
+            notification_id=63,
+            title="Bob",
+            body="Unrelated ping",
+            date=t62.strftime("%Y%m%dT%H%M%SZ"),
+            seen_at=t62,
+        )
+    )
+    assert 101 in sink._message_reply_targets
+    sink._on_replied(101, "Yes, still direct")
+    assert recorded == [
+        ("h-t5", "+15551234567", "Yes, still direct", "/org/bluez/obex/client/session0/message1"),
+    ]
+
+    # Same setup, but a late group ANCS matching the t=5 message arrives at t=62
+    # (57s after MAP -> inside CORRELATION_WINDOW_SECONDS) -> must revoke and block.
+    clock2 = [NOW]
+    sink2, recorded2 = _sink(monkeypatch, inline=True, now=lambda: clock2[0])
+    sink2.handle_ancs(_ancs(notification_id=64, body="Meet soon", seen_at=NOW))
+    clock2[0] = NOW + timedelta(seconds=5)
+    sink2.handle(_sms(handle="h-t5-grp", body="Meet soon", timestamp=t5, seen_at=t5))
+    assert 101 in sink2._message_reply_targets
+
+    clock2[0] = NOW + timedelta(seconds=62)
+    sink2.handle_ancs(
+        _ancs(
+            notification_id=65,
+            subtitle="To you & Bob",
+            body="Meet soon",
+            date=t62.strftime("%Y%m%dT%H%M%SZ"),
+            seen_at=t62,
+        )
+    )
+    assert 101 not in sink2._message_reply_targets
+    sink2._on_replied(101, "Should not send")
+    assert recorded2 == []
+
+
 def test_daemon_notification_message_reply_sends_verified_direct_thread(
     tmp_path, monkeypatch,
 ) -> None:
     daemon, storage, sent, deferred_read, failed_notices, _ = _daemon_with_operations(
         tmp_path, monkeypatch,
     )
+    ancs = _ancs(body="Dinner?")
     sms = _sms(handle="h-ok", body="Dinner?")
-    append_event(_ancs(body="Dinner?").correlation_dict(), storage=storage)
+    append_event(ancs.correlation_dict(), storage=storage)
     append_event(sms.to_dict(), storage=storage)
+    daemon.events.ancs(ancs)
+    daemon.events.message(sms, persist=False)
 
     daemon._notification_message_reply(
         "h-ok", "+15551234567", "Yes!", "/org/bluez/obex/client/session0/h-ok",
@@ -568,6 +627,28 @@ def test_daemon_notification_message_reply_sends_verified_direct_thread(
     assert failed_notices == []
 
 
+def test_daemon_notification_message_reply_fails_closed_without_live_ancs_proof(
+    tmp_path, monkeypatch,
+) -> None:
+    daemon, storage, sent, deferred_read, failed_notices, _ = _daemon_with_operations(
+        tmp_path, monkeypatch,
+    )
+    # 1. History has a 1:1 message, but ANCS was missing/disconnected when live MAP arrived.
+    sms_no_ancs = _sms(handle="h-no-ancs", body="Any news?")
+    append_event(sms_no_ancs.to_dict(), storage=storage)
+    daemon.events.message(sms_no_ancs, persist=False)
+    daemon._notification_message_reply("h-no-ancs", "+15551234567", "Hi", "/p/no-ancs")
+
+    # 2. History has a 1:1 message, but EventDispatcher never tracked or proved the handle.
+    sms_untracked = _sms(handle="h-untracked", body="Old message")
+    append_event(sms_untracked.to_dict(), storage=storage)
+    daemon._notification_message_reply("h-untracked", "+15551234567", "Hi", "/p/untracked")
+
+    assert sent == []
+    assert deferred_read == []
+    assert failed_notices == [(False, True), (False, True)]
+
+
 def test_daemon_notification_message_reply_fails_closed_for_group_ambiguous_and_unready(
     tmp_path, monkeypatch,
 ) -> None:
@@ -576,37 +657,37 @@ def test_daemon_notification_message_reply_fails_closed_for_group_ambiguous_and_
     )
 
     # 1. Group message correlated via ANCS -> refused.
-    append_event(
-        _ancs(notification_id=70, subtitle="Family", body="Group ping").correlation_dict(),
-        storage=storage,
-    )
-    append_event(_sms(handle="h-group", body="Group ping").to_dict(), storage=storage)
+    group_ancs = _ancs(notification_id=70, subtitle="Family", body="Group ping")
+    group_sms = _sms(handle="h-group", body="Group ping")
+    append_event(group_ancs.correlation_dict(), storage=storage)
+    append_event(group_sms.to_dict(), storage=storage)
+    daemon.events.ancs(group_ancs)
+    daemon.events.message(group_sms, persist=False)
     daemon._notification_message_reply("h-group", "+15551234567", "Hi", "/p/group")
 
     # 2. Ambiguous repeated body across direct + group -> refused.
-    append_event(
-        _ancs(notification_id=71, subtitle="", body="ok").correlation_dict(),
-        storage=storage,
-    )
-    append_event(
-        _ancs(notification_id=72, subtitle="To you & Bob", body="ok").correlation_dict(),
-        storage=storage,
-    )
-    append_event(_sms(handle="h-ambig", body="ok").to_dict(), storage=storage)
+    direct_ok = _ancs(notification_id=71, subtitle="", body="ok")
+    group_ok = _ancs(notification_id=72, subtitle="To you & Bob", body="ok")
+    ambig_sms = _sms(handle="h-ambig", body="ok")
+    append_event(direct_ok.correlation_dict(), storage=storage)
+    append_event(group_ok.correlation_dict(), storage=storage)
+    append_event(ambig_sms.to_dict(), storage=storage)
+    daemon.events.ancs(direct_ok)
+    daemon.events.ancs(group_ok)
+    daemon.events.message(ambig_sms, persist=False)
     daemon._notification_message_reply("h-ambig", "+15551234567", "Sure", "/p/ambig")
 
     # 3. Alphanumeric non-reply-ready thread -> refused.
-    append_event(
-        _sms(
-            handle="h-alpha",
-            sender_address="2265687",
-            sender_phone_norm="2265687",
-            contact_name=None,
-            sender_alphanumeric="BANKOTP",
-            body="Your alert",
-        ).to_dict(),
-        storage=storage,
+    alpha_sms = _sms(
+        handle="h-alpha",
+        sender_address="2265687",
+        sender_phone_norm="2265687",
+        contact_name=None,
+        sender_alphanumeric="BANKOTP",
+        body="Your alert",
     )
+    append_event(alpha_sms.to_dict(), storage=storage)
+    daemon.events.message(alpha_sms, persist=False)
     daemon._notification_message_reply("h-alpha", "2265687", "STOP", "/p/alpha")
 
     # 4. Missing handle -> refused.
@@ -615,6 +696,71 @@ def test_daemon_notification_message_reply_fails_closed_for_group_ambiguous_and_
     assert sent == []
     assert deferred_read == []
     assert failed_notices == [(False, True)] * 4
+
+
+def test_direct_reply_route_rejects_ambiguous_message_even_after_newer_1to1_message(
+    tmp_path, monkeypatch,
+) -> None:
+    daemon, storage, sent, deferred_read, failed_notices, _ = _daemon_with_operations(
+        tmp_path, monkeypatch,
+    )
+    # h-ambig arrives with conflicting direct + group ANCS (marked group_ambiguous).
+    append_event(
+        _ancs(notification_id=73, subtitle="", body="ok").correlation_dict(),
+        storage=storage,
+    )
+    append_event(
+        _ancs(notification_id=74, subtitle="To you & Bob", body="ok").correlation_dict(),
+        storage=storage,
+    )
+    append_event(_sms(handle="h-ambig", body="ok").to_dict(), storage=storage)
+
+    # A newer unambiguous 1:1 message arrives from the same sender, clearing the
+    # thread-level group_ambiguous flag and making the thread reply_ready again.
+    later = NOW + timedelta(minutes=5)
+    append_event(
+        _ancs(
+            notification_id=75,
+            subtitle="",
+            body="Unrelated 1:1 follow-up",
+            date=later.strftime("%Y%m%dT%H%M%SZ"),
+            seen_at=later,
+        ).correlation_dict(),
+        storage=storage,
+    )
+    append_event(
+        _sms(
+            handle="h-newer",
+            body="Unrelated 1:1 follow-up",
+            timestamp=later,
+            seen_at=later,
+        ).to_dict(),
+        storage=storage,
+    )
+
+    operations = daemon._dbus_service.operations
+    threads = operations._conversations.threads()
+    assert len(threads) == 1
+    assert threads[0]["group_ambiguous"] is False
+    assert threads[0]["reply_ready"] is True
+
+    # Replying to h-ambig must STILL fail closed at send-time route resolution.
+    errors: list[Exception] = []
+    try:
+        operations.send_direct_message_reply(
+            "h-ambig",
+            "+15551234567",
+            "Replying to ambiguous message",
+            lambda _t: None,
+            errors.append,
+        )
+    except Exception as error:
+        errors.append(error)
+
+    assert len(errors) == 1
+    assert sent == []
+    assert deferred_read == []
+    assert failed_notices == []
 
 
 def test_daemon_notification_message_reply_rechecks_after_late_group_ancs_in_queue(
@@ -633,22 +779,26 @@ def test_daemon_notification_message_reply_rechecks_after_late_group_ancs_in_que
         ).to_dict(),
         storage=storage,
     )
-    # New message arrives; initially looks 1:1 when queued.
-    append_event(_sms(handle="h-late-group", body="See you at 7").to_dict(), storage=storage)
+    # New message arrives with direct ANCS; initially looks 1:1 when queued.
+    direct_ancs = _ancs(notification_id=79, subtitle="", body="See you at 7")
+    late_sms = _sms(handle="h-late-group", body="See you at 7")
+    append_event(direct_ancs.correlation_dict(), storage=storage)
+    append_event(late_sms.to_dict(), storage=storage)
+    daemon.events.ancs(direct_ancs)
+    daemon.events.message(late_sms, persist=False)
 
     daemon._notification_message_reply(
         "h-late-group", "+15551234567", "Sounds good", "/p/late",
     )
     assert len(queued_jobs) == 1
 
-    # Before the OBEX turn runs, late group ANCS arrives and moves h-late-group
-    # into a group thread (while Alice's older 1:1 thread still exists!).
-    append_event(
-        _ancs(notification_id=80, subtitle="To you & Bob", body="See you at 7").correlation_dict(),
-        storage=storage,
-    )
+    # Before the OBEX turn runs, late group ANCS arrives and marks h-late-group
+    # ambiguous/group (while Alice's older 1:1 thread still exists!).
+    late_group_ancs = _ancs(notification_id=80, subtitle="To you & Bob", body="See you at 7")
+    append_event(late_group_ancs.correlation_dict(), storage=storage)
+    daemon.events.ancs(late_group_ancs)
 
-    op, on_success, on_error = queued_jobs.pop(0)
+    op, on_success, _on_error = queued_jobs.pop(0)
     on_success(op())
 
     assert sent == []
@@ -659,10 +809,14 @@ def test_daemon_notification_message_reply_rechecks_after_late_group_ancs_in_que
 def test_daemon_notification_message_reply_fails_closed_without_storage_or_dbus_and_reports_unknown(
     tmp_path, monkeypatch,
 ) -> None:
-    # Storage disabled -> no history -> fails closed.
+    # Storage disabled -> no history -> fails closed even with direct live ANCS.
     daemon_no_store, _s, sent, _read, notices, _ = _daemon_with_operations(
         tmp_path / "nostore", monkeypatch, policy=NO_STORAGE,
     )
+    ancs_no_store = _ancs(notification_id=81, body="No history")
+    sms_no_store = _sms(handle="h1", body="No history")
+    daemon_no_store.events.ancs(ancs_no_store)
+    daemon_no_store.events.message(sms_no_store, persist=False)
     daemon_no_store._notification_message_reply("h1", "+15551234567", "Hi", "/p/1")
     assert sent == []
     assert notices == [(False, True)]
@@ -679,8 +833,12 @@ def test_daemon_notification_message_reply_fails_closed_without_storage_or_dbus_
     daemon_err, storage_err, _sent2, deferred_read, err_notices, _ = _daemon_with_operations(
         tmp_path / "err", monkeypatch, send_impl=_unknown,
     )
-    append_event(_ancs(body="Ping").correlation_dict(), storage=storage_err)
-    append_event(_sms(handle="h-err", body="Ping").to_dict(), storage=storage_err)
+    err_ancs = _ancs(notification_id=82, body="Ping")
+    err_sms = _sms(handle="h-err", body="Ping")
+    append_event(err_ancs.correlation_dict(), storage=storage_err)
+    append_event(err_sms.to_dict(), storage=storage_err)
+    daemon_err.events.ancs(err_ancs)
+    daemon_err.events.message(err_sms, persist=False)
     daemon_err._notification_message_reply("h-err", "+15551234567", "Pong", "/p/err")
     assert deferred_read == []
     assert err_notices == [(True, False)]
