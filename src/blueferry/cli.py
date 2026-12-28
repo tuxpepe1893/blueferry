@@ -41,6 +41,7 @@ _OBEXD_PATHS = (
     "/usr/lib/bluetooth/obexd",  # Arch Linux
     "/usr/libexec/bluetooth/obexd",  # Debian/Ubuntu, Fedora
 )
+_OBEX_SYSTEMD_UNITS = ("obex.service", "dbus-org.bluez.obex.service")
 
 
 def _find_obexd() -> str | None:
@@ -49,6 +50,46 @@ def _find_obexd() -> str | None:
     if on_path:
         return on_path
     return next((path for path in _OBEXD_PATHS if os.path.isfile(path)), None)
+
+
+def _masked_obex_units() -> tuple[str, ...]:
+    """Return masked systemd user OBEX units without activating them."""
+    from blueferry import commands, service_manager
+    from blueferry.errors import CommandError
+
+    if service_manager.init_system() != service_manager.SYSTEMD:
+        return ()
+    try:
+        result = commands.run_command(
+            [
+                service_manager.SYSTEMCTL,
+                "--user",
+                "show",
+                "--property=Id,LoadState",
+                *_OBEX_SYSTEMD_UNITS,
+            ],
+            timeout=5,
+            check=False,
+        )
+    except CommandError:
+        return ()
+    if result.returncode != 0:
+        return ()
+    masked: list[str] = []
+    for block in result.stdout.split("\n\n"):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            key, sep, value = line.partition("=")
+            if sep:
+                fields[key.strip()] = value.strip()
+        unit = fields.get("Id", "")
+        if (
+            fields.get("LoadState") == "masked"
+            and unit in _OBEX_SYSTEMD_UNITS
+            and unit not in masked
+        ):
+            masked.append(unit)
+    return tuple(masked)
 
 
 @app.command()
@@ -119,6 +160,16 @@ def doctor(verbose: bool = typer.Option(False, "-v", "--verbose")):
         ok = False
     else:
         log.info("BlueZ OBEX daemon installed: %s", obexd)
+    masked_obex = _masked_obex_units()
+    if masked_obex:
+        units = " ".join(masked_obex)
+        log.error("BlueZ OBEX user service is masked (%s)", ", ".join(masked_obex))
+        log.error("    Unmask it: systemctl --user unmask %s", units)
+        log.error(
+            "    If masked system-wide, check: systemctl --user status %s",
+            units,
+        )
+        ok = False
 
     # Adapter CoD
     cod = bluez_setup.current_cod()
@@ -177,6 +228,8 @@ def doctor(verbose: bool = typer.Option(False, "-v", "--verbose")):
     if not _doctor_hfp_plugin(log):
         warnings = True
     if not _doctor_mns(log):
+        warnings = True
+    if not _doctor_obex_mtu(log):
         warnings = True
     if not _doctor_av_sync(log):
         warnings = True
@@ -647,6 +700,34 @@ def _doctor_mns(log: logging.Logger) -> bool:
         "and workaround before changing its configuration: "
         "https://blueferry.weirdware.io/docs/en/user/troubleshooting/"
         "#sending-works-but-incoming-messages-never-arrive"
+    )
+    return False
+
+
+def _doctor_obex_mtu(log: logging.Logger) -> bool:
+    """Warn on BlueZ versions affected by the obexd L2CAP MTU swap bug (< 5.84)."""
+    from blueferry import bluetooth_capabilities, commands
+
+    stack = bluetooth_capabilities.bluez_stack(
+        run_command=commands.run_command,
+        experimental=False,
+    )
+    version = str(stack.get("bluez_version") or "")
+    if not version:
+        return True
+    if not bluetooth_capabilities.bluez_obex_mtu_swapped(version):
+        log.info("BlueZ version: %s  OK", version)
+        return True
+    log.warning(
+        "BlueZ %s has an upstream obexd MTU bug (fixed in BlueZ 5.84): "
+        "outgoing messages longer than about 290 UTF-8 bytes fail with "
+        "'Message too long' and can wedge or crash obexd.",
+        version,
+    )
+    log.warning(
+        "    Upgrade BlueZ to 5.84 or newer to send longer messages. "
+        "Details: https://blueferry.weirdware.io/docs/en/user/troubleshooting/"
+        "#long-messages-fail-to-send"
     )
     return False
 

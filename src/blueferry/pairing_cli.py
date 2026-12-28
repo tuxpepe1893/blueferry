@@ -12,6 +12,7 @@ from blueferry.client import BackendClient, BackendError
 from blueferry.errors import PairingError
 from blueferry.models import BackendStatus
 from blueferry.onboarding import ancs_unavailable_detail
+from blueferry.pair_setup import SERVICE_NOT_INSTALLED
 from blueferry.quirks_report import cli_issue_hint, latest_report
 from blueferry.setup_client import DISCOVERY_SECONDS, BluetoothCompatibility, SetupClient
 from blueferry.setup_verification import (
@@ -322,14 +323,32 @@ def run_wizard(
             typer.echo(cli_issue_hint())
         return 1
     typer.echo(typer.style("✓ Linux-side setup complete", fg=typer.colors.GREEN))
+    service_not_installed = (
+        getattr(result, "service", "") == SERVICE_NOT_INSTALLED
+    )
+    if service_not_installed:
+        typer.echo(
+            typer.style(
+                "⚠ blueferry.service is not installed; start the backend "
+                "manually with `blueferry run`.",
+                fg=typer.colors.YELLOW,
+            )
+        )
     if getattr(result, "quirks_report", "") and not result.ancs_ready:
         typer.echo(cli_issue_hint())
-    try:
-        status = BackendClient().status()
-    except BackendError:
+    if service_not_installed:
         status = BackendStatus(
-            map=result.transports.map, pbap=result.transports.pbap, ancs=result.ancs_ready,
+            map=result.transports.map,
+            pbap=result.transports.pbap,
+            ancs=result.ancs_ready,
         )
+    else:
+        try:
+            status = BackendClient().status()
+        except BackendError:
+            status = BackendStatus(
+                map=result.transports.map, pbap=result.transports.pbap, ancs=result.ancs_ready,
+            )
     ancs_enabled = getattr(
         result,
         "ancs_enabled",
@@ -340,6 +359,8 @@ def run_wizard(
         notifications_supported=ancs_enabled,
         live=status.to_dict(),
     )
+    limited = bool(getattr(compatibility, "ancs_limited_controller", False))
+    vendor = str(getattr(compatibility, "controller_vendor", "") or "")
     _print_iphone_steps(
         result.device.uuids,
         remaining=remaining,
@@ -347,13 +368,16 @@ def run_wizard(
         ancs_enabled=ancs_enabled,
         ancs_ready=status.ancs,
         subscribed=bool(status.extra.get("ancs_subscribed")),
+        limited=limited,
     )
-    if ancs_enabled and not status.ancs:
+    if ancs_enabled and not status.ancs and not service_not_installed:
         _print_ancs_repair_hint(
             status=status.to_dict(),
-            limited=bool(getattr(compatibility, "ancs_limited_controller", False)),
-            vendor=str(getattr(compatibility, "controller_vendor", "") or ""),
+            limited=limited,
+            vendor=vendor,
         )
+    if service_not_installed:
+        return 0
 
     prompt = (
         "Have you completed the remaining iPhone steps? Verify the connection now?"
@@ -373,7 +397,7 @@ def run_wizard(
                 time.sleep(2)
                 continue
             profiles_ready = message_profiles_ready(status.to_dict())
-            notification_ready = status.ancs or not ancs_enabled
+            notification_ready = status.ancs or not ancs_enabled or limited
             if profiles_ready and notification_ready:
                 detail = _verification_detail(
                     ancs_ready=status.ancs,
@@ -405,6 +429,7 @@ def _print_iphone_steps(
     ancs_enabled: bool,
     ancs_ready: bool,
     subscribed: bool = False,
+    limited: bool = False,
 ) -> None:
     if not remaining:
         return
@@ -435,6 +460,7 @@ def _print_iphone_steps(
         )
     elif (
         NOTIFICATION_ACCESS in remaining
+        and not limited
         and not (ancs_ready or subscribed)
         and ancs_uuid not in uuids
     ):
