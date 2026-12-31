@@ -374,8 +374,9 @@ def build_threads_with_ambiguous_handles(
             if identity:
                 thread["aliases"] = sorted({*thread["aliases"], f"address:{identity}"})
 
+        handle = str(event.get("handle") or "")
         message = {
-            "handle": str(event.get("handle") or ""),
+            "handle": handle,
             "address": address or "",
             "body": str(event.get("body") or ""),
             "timestamp": _event_time(event),
@@ -390,8 +391,8 @@ def build_threads_with_ambiguous_handles(
         thread["messages"].append(message)
         if not is_group and event.get("group_ambiguous"):
             maybe_group.add(id(message))
-            if message["handle"]:
-                ambiguous_handles.add(message["handle"])
+            if handle:
+                ambiguous_handles.add(handle)
         if timestamp_order(str(message["timestamp"])) >= timestamp_order(thread["last_ts"]):
             thread["last_ts"] = message["timestamp"]
             if event.get("group_observed_sender"):
